@@ -1,3 +1,4 @@
+import type { StorageDriver } from '@/db/schema';
 import { GDriveStorageProvider } from './gdrive-provider';
 import { LocalStorageProvider } from './local-provider';
 import type { StorageProvider } from './types';
@@ -14,10 +15,14 @@ export {
 } from './types';
 
 /**
- * Returns the active StorageProvider configured by `STORAGE_DRIVER` (`local` or `gdrive`).
+ * Returns a StorageProvider for the explicit driver override or `STORAGE_DRIVER` (`local` or `gdrive`).
  */
-export function getStorageProvider(): StorageProvider {
-  const driver = (process.env.STORAGE_DRIVER?.trim() || 'local').toLowerCase();
+export function getStorageProvider(
+  driverOverride?: StorageDriver
+): StorageProvider {
+  const driver = (
+    driverOverride ?? (process.env.STORAGE_DRIVER?.trim() || 'local')
+  ).toLowerCase();
 
   switch (driver) {
     case 'local':
