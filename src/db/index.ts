@@ -1,14 +1,16 @@
 import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { Pool } from 'pg';
+import * as schema from './schema';
 
-export type Database = NodePgDatabase & { $client: Pool };
+export type Database = NodePgDatabase<typeof schema> & { $client: Pool };
 
 export function createDb(connectionString: string): Database {
-  if (!connectionString) {
+  const trimmed = connectionString.trim();
+  if (!trimmed) {
     throw new Error('DATABASE_URL is required');
   }
-  const pgPool = new Pool({ connectionString });
-  return drizzle(pgPool);
+  const pgPool = new Pool({ connectionString: trimmed });
+  return drizzle(pgPool, { schema });
 }
 
 const globalForDb = globalThis as unknown as {
