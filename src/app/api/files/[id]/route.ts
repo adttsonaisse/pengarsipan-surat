@@ -23,25 +23,31 @@ export async function DELETE(
     );
   }
 
-  const [asset] = await db
-    .select({
+  // Atomically claim the PENDING row before deleting from external storage to prevent TOCTOU races.
+  const [claimed] = await db
+    .update(fileAssets)
+    .set({ status: 'ORPHANED' })
+    .where(and(eq(fileAssets.id, id), eq(fileAssets.status, 'PENDING')))
+    .returning({
       id: fileAssets.id,
-      status: fileAssets.status,
       storageDriver: fileAssets.storageDriver,
       storageKey: fileAssets.storageKey,
-    })
-    .from(fileAssets)
-    .where(eq(fileAssets.id, id))
-    .limit(1);
+    });
 
-  if (!asset) {
-    return NextResponse.json(
-      { error: 'File tidak ditemukan', code: 'NOT_FOUND' },
-      { status: 404 }
-    );
-  }
+  if (!claimed) {
+    const [existing] = await db
+      .select({ id: fileAssets.id })
+      .from(fileAssets)
+      .where(eq(fileAssets.id, id))
+      .limit(1);
 
-  if (asset.status !== 'PENDING') {
+    if (!existing) {
+      return NextResponse.json(
+        { error: 'File tidak ditemukan', code: 'NOT_FOUND' },
+        { status: 404 }
+      );
+    }
+
     return NextResponse.json(
       {
         error: 'File sudah terlampir pada arsip dan tidak dapat dihapus langsung',
@@ -52,9 +58,18 @@ export async function DELETE(
   }
 
   try {
-    const storage = getStorageProvider(asset.storageDriver);
-    await storage.delete(asset.storageKey);
+    const storage = getStorageProvider(claimed.storageDriver);
+    await storage.delete(claimed.storageKey);
   } catch (error) {
+    try {
+      await db
+        .update(fileAssets)
+        .set({ status: 'PENDING' })
+        .where(and(eq(fileAssets.id, claimed.id), eq(fileAssets.status, 'ORPHANED')));
+    } catch {
+      // Best-effort revert when storage deletion fails.
+    }
+
     if (error instanceof StorageDisconnectedError) {
       return NextResponse.json(
         {
@@ -74,20 +89,9 @@ export async function DELETE(
     );
   }
 
-  const [deleted] = await db
+  await db
     .delete(fileAssets)
-    .where(and(eq(fileAssets.id, id), eq(fileAssets.status, 'PENDING')))
-    .returning({ id: fileAssets.id });
+    .where(and(eq(fileAssets.id, claimed.id), eq(fileAssets.status, 'ORPHANED')));
 
-  if (!deleted) {
-    return NextResponse.json(
-      {
-        error: 'File sudah terlampir pada arsip dan tidak dapat dihapus langsung',
-        code: 'FILE_NOT_PENDING',
-      },
-      { status: 409 }
-    );
-  }
-
-  return NextResponse.json({ ok: true, id: deleted.id }, { status: 200 });
+  return NextResponse.json({ ok: true, id: claimed.id }, { status: 200 });
 }

@@ -102,7 +102,14 @@ export async function POST(request: NextRequest) {
           { status: 422 }
         );
       }
-      throw error;
+
+      return NextResponse.json(
+        {
+          error: 'Gagal memproses kompresi file PDF',
+          code: 'COMPRESSION_SERVICE_ERROR',
+        },
+        { status: 500 }
+      );
     }
   }
 

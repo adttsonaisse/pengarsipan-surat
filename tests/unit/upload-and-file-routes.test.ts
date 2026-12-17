@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { afterEach, describe, it, expect, beforeEach, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import type { SessionUser } from '@/lib/auth/session';
 
@@ -6,6 +6,7 @@ const mockRequireApiSession = vi.fn();
 const mockGetStorageProvider = vi.fn();
 const mockDbSelect = vi.fn();
 const mockDbInsert = vi.fn();
+const mockDbUpdate = vi.fn();
 const mockDbDelete = vi.fn();
 
 vi.mock('@/lib/auth/rbac', () => ({
@@ -26,6 +27,7 @@ vi.mock('@/db', () => ({
   db: {
     select: (...args: unknown[]) => mockDbSelect(...args),
     insert: (...args: unknown[]) => mockDbInsert(...args),
+    update: (...args: unknown[]) => mockDbUpdate(...args),
     delete: (...args: unknown[]) => mockDbDelete(...args),
   },
 }));
@@ -72,12 +74,23 @@ function makeUploadRequest(file: File | null): NextRequest {
 }
 
 describe('Upload & File API routes', () => {
+  const originalGsBinaryPath = process.env.GS_BINARY_PATH;
+
   beforeEach(() => {
     mockRequireApiSession.mockReset();
     mockGetStorageProvider.mockReset();
     mockDbSelect.mockReset();
     mockDbInsert.mockReset();
+    mockDbUpdate.mockReset();
     mockDbDelete.mockReset();
+  });
+
+  afterEach(() => {
+    if (originalGsBinaryPath === undefined) {
+      delete process.env.GS_BINARY_PATH;
+    } else {
+      process.env.GS_BINARY_PATH = originalGsBinaryPath;
+    }
   });
 
   describe('POST /api/uploads', () => {
@@ -160,6 +173,26 @@ describe('Upload & File API routes', () => {
         code: 'PROTECTED_OR_CORRUPT',
       });
       expect(mockGetStorageProvider).not.toHaveBeenCalled();
+    });
+
+    it('returns structured 500 JSON when Ghostscript binary fails to launch (ENOENT)', async () => {
+      process.env.GS_BINARY_PATH = '/nonexistent/path/to/gs-missing-binary';
+      mockRequireApiSession.mockResolvedValueOnce({ user: STAF_TU_USER });
+      mockSelectRows([{ maxUploadSizeMb: 25 }]);
+
+      const res = await uploadPost(
+        makeUploadRequest(
+          new File([VALID_MINIMAL_PDF], 'valid.pdf', { type: 'application/pdf' })
+        )
+      );
+
+      expect(res.status).toBe(500);
+      expect(await res.json()).toEqual({
+        error: 'Gagal memproses kompresi file PDF',
+        code: 'COMPRESSION_SERVICE_ERROR',
+      });
+      expect(mockGetStorageProvider).not.toHaveBeenCalled();
+      expect(mockDbInsert).not.toHaveBeenCalled();
     });
 
     it('returns 503 with exact message on StorageDisconnectedError', async () => {
@@ -467,6 +500,21 @@ describe('Upload & File API routes', () => {
   });
 
   describe('DELETE /api/files/[id]', () => {
+    function mockUpdateClaim(rows: unknown[]) {
+      const returning = vi.fn().mockResolvedValue(rows);
+      const where = vi.fn().mockReturnValue({ returning });
+      const set = vi.fn().mockReturnValue({ where });
+      mockDbUpdate.mockReturnValueOnce({ set });
+      return { set, where, returning };
+    }
+
+    function mockUpdateRevert() {
+      const where = vi.fn().mockResolvedValue(undefined);
+      const set = vi.fn().mockReturnValue({ where });
+      mockDbUpdate.mockReturnValueOnce({ set });
+      return { set, where };
+    }
+
     it('returns 401 when unauthenticated and enforces ADMIN/STAF_TU', async () => {
       mockRequireApiSession.mockResolvedValueOnce({
         response: new Response(JSON.stringify({ error: 'Unauthorized' }), {
@@ -494,9 +542,11 @@ describe('Upload & File API routes', () => {
         { params: Promise.resolve({ id: 'bad-id' }) }
       );
       expect(badRes.status).toBe(400);
+      expect(mockDbUpdate).not.toHaveBeenCalled();
       expect(mockDbSelect).not.toHaveBeenCalled();
 
       mockRequireApiSession.mockResolvedValueOnce({ user: STAF_TU_USER });
+      mockUpdateClaim([]);
       mockSelectRows([]);
       const missingRes = await fileDelete(
         new NextRequest(`http://localhost:3000/api/files/${VALID_FILE_ID}`, {
@@ -505,18 +555,19 @@ describe('Upload & File API routes', () => {
         { params: Promise.resolve({ id: VALID_FILE_ID }) }
       );
       expect(missingRes.status).toBe(404);
+      expect(mockGetStorageProvider).not.toHaveBeenCalled();
     });
 
-    it('returns 503 without deleting DB row when storage.delete throws StorageDisconnectedError', async () => {
+    it('reverts status to PENDING and returns 503 without deleting DB row when storage.delete throws StorageDisconnectedError', async () => {
       mockRequireApiSession.mockResolvedValueOnce({ user: STAF_TU_USER });
-      mockSelectRows([
+      mockUpdateClaim([
         {
           id: VALID_FILE_ID,
-          status: 'PENDING',
           storageDriver: 'GDRIVE',
           storageKey: 'gdrive-pending-1',
         },
       ]);
+      const revertCall = mockUpdateRevert();
       mockGetStorageProvider.mockReturnValueOnce({
         driver: 'GDRIVE',
         delete: vi
@@ -534,19 +585,14 @@ describe('Upload & File API routes', () => {
       );
 
       expect(res.status).toBe(503);
+      expect(revertCall.set).toHaveBeenCalledWith({ status: 'PENDING' });
       expect(mockDbDelete).not.toHaveBeenCalled();
     });
 
-    it('returns 409 when attempting to delete an ATTACHED file', async () => {
+    it('claims atomically before storage.delete and returns 409 without calling storage.delete if concurrently attached', async () => {
       mockRequireApiSession.mockResolvedValueOnce({ user: STAF_TU_USER });
-      mockSelectRows([
-        {
-          id: VALID_FILE_ID,
-          status: 'ATTACHED',
-          storageDriver: 'LOCAL',
-          storageKey: '2026/12/attached.pdf',
-        },
-      ]);
+      const claimCall = mockUpdateClaim([]);
+      mockSelectRows([{ id: VALID_FILE_ID }]);
 
       const res = await fileDelete(
         new NextRequest(`http://localhost:3000/api/files/${VALID_FILE_ID}`, {
@@ -556,16 +602,16 @@ describe('Upload & File API routes', () => {
       );
 
       expect(res.status).toBe(409);
+      expect(claimCall.set).toHaveBeenCalledWith({ status: 'ORPHANED' });
       expect(mockGetStorageProvider).not.toHaveBeenCalled();
       expect(mockDbDelete).not.toHaveBeenCalled();
     });
 
-    it('deletes PENDING file from storage first then from file_assets DB', async () => {
+    it('atomically claims PENDING row, deletes from storage, then removes DB row', async () => {
       mockRequireApiSession.mockResolvedValueOnce({ user: STAF_TU_USER });
-      mockSelectRows([
+      const claimCall = mockUpdateClaim([
         {
           id: VALID_FILE_ID,
-          status: 'PENDING',
           storageDriver: 'LOCAL',
           storageKey: '2026/12/pending.pdf',
         },
@@ -577,8 +623,7 @@ describe('Upload & File API routes', () => {
         delete: mockStorageDelete,
       });
 
-      const returning = vi.fn().mockResolvedValue([{ id: VALID_FILE_ID }]);
-      const where = vi.fn().mockReturnValue({ returning });
+      const where = vi.fn().mockResolvedValue(undefined);
       mockDbDelete.mockReturnValueOnce({ where });
 
       const res = await fileDelete(
@@ -590,9 +635,16 @@ describe('Upload & File API routes', () => {
 
       expect(res.status).toBe(200);
       expect(await res.json()).toEqual({ ok: true, id: VALID_FILE_ID });
+      expect(claimCall.set).toHaveBeenCalledWith({ status: 'ORPHANED' });
       expect(mockGetStorageProvider).toHaveBeenCalledWith('LOCAL');
       expect(mockStorageDelete).toHaveBeenCalledWith('2026/12/pending.pdf');
       expect(mockDbDelete).toHaveBeenCalledTimes(1);
+      expect(claimCall.where.mock.invocationCallOrder[0]).toBeLessThan(
+        mockStorageDelete.mock.invocationCallOrder[0]
+      );
+      expect(mockStorageDelete.mock.invocationCallOrder[0]).toBeLessThan(
+        mockDbDelete.mock.invocationCallOrder[0]
+      );
     });
   });
 });

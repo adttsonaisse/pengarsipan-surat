@@ -37,11 +37,28 @@ export type PdfCompressionResult = {
   isCompressed: boolean;
 };
 
+const GS_LAUNCH_ERROR_CODES = new Set([
+  'ENOENT',
+  'EACCES',
+  'EPERM',
+  'ENOEXEC',
+  'EISDIR',
+  'ENOTDIR',
+]);
+
 function createCorruptOrProtectedError(): PdfCompressionError {
   return new PdfCompressionError(
     'PROTECTED_OR_CORRUPT',
     'File PDF terproteksi kata sandi atau rusak'
   );
+}
+
+function isBinaryLaunchError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') {
+    return false;
+  }
+  const code = (error as NodeJS.ErrnoException).code;
+  return typeof code === 'string' && GS_LAUNCH_ERROR_CODES.has(code);
 }
 
 /**
@@ -83,7 +100,10 @@ export async function compressPdfBuffer(
       );
       stdout = res.stdout ?? '';
       stderr = res.stderr ?? '';
-    } catch {
+    } catch (error) {
+      if (isBinaryLaunchError(error)) {
+        throw error;
+      }
       throw createCorruptOrProtectedError();
     }
 

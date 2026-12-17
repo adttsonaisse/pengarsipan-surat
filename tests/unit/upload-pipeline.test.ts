@@ -1,8 +1,8 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, it, expect } from 'vitest';
+import { afterEach, describe, it, expect } from 'vitest';
 import { validateUploadedFile } from '@/lib/upload/validate';
 import { compressPdfBuffer, PdfCompressionError } from '@/lib/upload/compress-pdf';
 
@@ -138,6 +138,42 @@ function buildValidPdfWithStream(streamBody: string): Buffer {
 }
 
 describe('compressPdfBuffer', () => {
+  const originalGsBinaryPath = process.env.GS_BINARY_PATH;
+
+  afterEach(() => {
+    if (originalGsBinaryPath === undefined) {
+      delete process.env.GS_BINARY_PATH;
+    } else {
+      process.env.GS_BINARY_PATH = originalGsBinaryPath;
+    }
+  });
+
+  it('rethrows ENOENT / EACCES binary launch errors instead of PdfCompressionError', async () => {
+    const samplePdf = buildValidPdfWithStream('BT /F1 12 Tf 72 720 Td (Test) Tj ET');
+    const before = listCompressTempDirs();
+
+    process.env.GS_BINARY_PATH = '/nonexistent/path/to/gs-missing-binary';
+    const missingErr = await compressPdfBuffer(samplePdf).catch((e: unknown) => e);
+    expect(missingErr).not.toBeInstanceOf(PdfCompressionError);
+    expect((missingErr as NodeJS.ErrnoException).code).toBe('ENOENT');
+
+    const nonExecDir = mkdtempSync(join(tmpdir(), 'earsip-test-noexec-'));
+    try {
+      const nonExecGs = join(nonExecDir, 'gs');
+      writeFileSync(nonExecGs, '#!/bin/sh\nexit 0\n');
+      chmodSync(nonExecGs, 0o644);
+      process.env.GS_BINARY_PATH = nonExecGs;
+
+      const permErr = await compressPdfBuffer(samplePdf).catch((e: unknown) => e);
+      expect(permErr).not.toBeInstanceOf(PdfCompressionError);
+      expect((permErr as NodeJS.ErrnoException).code).toBe('EACCES');
+    } finally {
+      rmSync(nonExecDir, { recursive: true, force: true });
+    }
+
+    expect(listCompressTempDirs()).toEqual(before);
+  });
+
   it('throws PdfCompressionError on corrupt PDF without leaking temp files (Review Focus #2)', async () => {
     const before = listCompressTempDirs();
 
