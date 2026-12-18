@@ -6,10 +6,13 @@ Arsitektur: aplikasi Next.js di **Vercel**, database **Turso** (libSQL/SQLite), 
 
 ```bash
 turso auth login
-turso db create earsip
+turso db locations                  # daftar lokasi; pilih yang Singapore (kode persisnya bisa berbeda per versi CLI)
+turso db create earsip --location <kode-lokasi-singapore>
 turso db show earsip --url          # -> libsql://earsip-<org>.turso.io  (DATABASE_URL)
 turso db tokens create earsip       # -> DATABASE_AUTH_TOKEN
 ```
+
+> **Region harus sama.** Vercel Function dipasang di `sin1` (Singapore) lewat `vercel.json` (`"regions": ["sin1"]`). Lokasi database Turso harus Singapore juga; kalau tidak, setiap query menyeberang samudra dan transaksi tulis menahan kunci DB selama round trip itu. Jika memilih lokasi Turso lain, ubah `regions` di `vercel.json` ke region Vercel terdekat dengannya.
 
 ## 2. Migrasi & admin pertama (dari mesin pengembang)
 
@@ -25,7 +28,7 @@ BOOTSTRAP_ADMIN_NAME='Nama Admin' \
 npm run db:bootstrap
 ```
 
-Bootstrap idempoten (data master + `system_settings` default + satu akun ADMIN). Jangan jalankan `npm run db:seed` di produksi (akun demo berkata sandi `Password123!`). Jangan simpan `BOOTSTRAP_*` di Vercel.
+Bootstrap idempoten (data master + `system_settings` default + satu akun ADMIN). Jangan jalankan `npm run db:seed` di produksi (akun demo dengan kata sandi `Password123!`). Jangan simpan `BOOTSTRAP_*` di Vercel.
 
 ## 3. Project Vercel
 
@@ -83,7 +86,15 @@ Asumsi Turso remote tidak dapat diverifikasi offline, jadi cek manual:
 3. Upload PDF **>5 MB** lewat UI (jalur Blob) → `Berhasil`; buka pratinjau dan download.
 4. `Backup sekarang` → riwayat menampilkan `Berhasil` (label `Manual`).
 5. **Restore** backup segar tersebut → berhasil dan atomik; data tetap benar; **admin yang me-restore tetap login**.
-6. **FK enforcement:** coba hapus Bagian yang masih punya pengguna lewat UI admin → harus **ditolak**.
+6. **FK enforcement** (uji sebenarnya di database Turso, bukan cek level aplikasi):
+
+```bash
+turso db shell earsip "PRAGMA foreign_keys"   # harus 1
+turso db shell earsip "INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at) VALUES ('fk-test', 'tidak-ada', 'fk-test', 0, 0)"
+# harus GAGAL dengan "FOREIGN KEY constraint failed"
+```
+
+   Restore tidak bergantung pada cascade FK (sesi dihapus eksplisit), tetapi integritas data sehari-hari bergantung pada FK aktif.
 7. Cron:
 
 ```bash

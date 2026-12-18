@@ -18,7 +18,6 @@ import { acquireJobLock, releaseJobLock } from '@/lib/db/locks';
 import { isValidUuid } from '@/lib/upload/file-route-helpers';
 import {
   executeRestoreSequence,
-  RestoreRollbackFailedError,
   RestoreRolledBackError,
 } from './restore-flow';
 import {
@@ -681,22 +680,6 @@ export async function restoreFromBackup(input: {
           });
         } catch {
           // Best-effort post-rollback audit log
-        }
-      } else if (error instanceof RestoreRollbackFailedError) {
-        try {
-          await recordAuditLog({
-            actorUserId: input.actorUserId,
-            action: 'BACKUP_RESTORE_FAILED',
-            entityType: 'backup_job',
-            entityId: targetJob.id,
-            metadata: {
-              restoredFromId: targetJob.id,
-              preRestoreBackupId: error.preRestoreBackupId,
-              errorMessage: error.message,
-            },
-          });
-        } catch {
-          // Best-effort post-failure audit log
         }
       }
       throw error;

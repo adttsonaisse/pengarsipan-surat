@@ -1,4 +1,4 @@
-import { gunzipSync } from 'node:zlib';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import { NextRequest } from 'next/server';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { eq } from 'drizzle-orm';
@@ -55,7 +55,6 @@ vi.mock('@/db', async (importOriginal) => ({
 
 import {
   executeRestoreSequence,
-  RestoreRollbackFailedError,
   RestoreRolledBackError,
 } from '@/lib/backup/restore-flow';
 import {
@@ -200,11 +199,10 @@ describe('Backup & Restore Engine', () => {
       expect(result.preRestoreBackupId).toBe('pre-1');
     });
 
-    it('automatically rolls back to PRE_RESTORE snapshot when target restore fails (Review Focus #5)', async () => {
+    it('throws RestoreRolledBackError on apply failure without re-applying the pre-restore snapshot', async () => {
       const applySnapshot = vi
         .fn()
-        .mockRejectedValueOnce(new Error('restore exited 1'))
-        .mockResolvedValueOnce(undefined);
+        .mockRejectedValueOnce(new Error('restore exited 1'));
 
       await expect(
         executeRestoreSequence({
@@ -215,14 +213,29 @@ describe('Backup & Restore Engine', () => {
           downloadTargetBackup: async () => Buffer.from('corrupt-target'),
           applySnapshot,
         })
-      ).rejects.toThrow(
-        'Restore gagal dan database telah dikembalikan ke snapshot pra-restore'
-      );
+      ).rejects.toMatchObject({
+        name: 'RestoreRolledBackError',
+        preRestoreBackupId: 'pre-1',
+        message:
+          'Restore gagal dan database telah dikembalikan ke snapshot pra-restore',
+      });
 
-      expect(applySnapshot).toHaveBeenCalledTimes(2);
-      expect(
-        applySnapshot.mock.calls[1][0].equals(Buffer.from('safe-snapshot'))
-      ).toBe(true);
+      expect(applySnapshot).toHaveBeenCalledTimes(1);
+    });
+
+    it('rethrows BackupValidationError from the target snapshot as-is', async () => {
+      const applySnapshot = vi
+        .fn()
+        .mockRejectedValueOnce(new BackupValidationError('Format file backup tidak valid'));
+
+      await expect(
+        executeRestoreSequence({
+          createPreRestoreSnapshot: async () => ({ id: 'pre-1', buffer: Buffer.alloc(0) }),
+          downloadTargetBackup: async () => Buffer.from('x'),
+          applySnapshot,
+        })
+      ).rejects.toBeInstanceOf(BackupValidationError);
+      expect(applySnapshot).toHaveBeenCalledTimes(1);
     });
 
     it('does not call applySnapshot when pre-restore snapshot or target download fails', async () => {
@@ -256,24 +269,6 @@ describe('Backup & Restore Engine', () => {
       ).rejects.toThrow(StorageDisconnectedError);
 
       expect(applySnapshot).not.toHaveBeenCalled();
-    });
-
-    it('throws RestoreRollbackFailedError when rollback itself fails', async () => {
-      const applySnapshot = vi
-        .fn()
-        .mockRejectedValueOnce(new Error('target broken'))
-        .mockRejectedValueOnce(new Error('rollback broken'));
-
-      await expect(
-        executeRestoreSequence({
-          createPreRestoreSnapshot: async () => ({
-            id: 'pre-99',
-            buffer: Buffer.from('safe'),
-          }),
-          downloadTargetBackup: async () => Buffer.from('target'),
-          applySnapshot,
-        })
-      ).rejects.toBeInstanceOf(RestoreRollbackFailedError);
     });
   });
 
@@ -487,7 +482,60 @@ describe('Backup & Restore Engine', () => {
       expect((seen[0] as unknown[]).length).toBe(1);
     });
 
-    it('rolls back to the PRE_RESTORE snapshot when the target cannot be restored, and logs BACKUP_RESTORE_ROLLED_BACK', async () => {
+    // A target that passes validation but fails inside the DB transaction (duplicate primary key).
+    async function brokenTarget(storage: StorageProvider) {
+      const target = await backupNow(storage);
+      const parsed = JSON.parse(
+        gunzipSync(stored.get(target.storageKey!)!).toString('utf8')
+      );
+      parsed.tables.departments.push({ ...parsed.tables.departments[0] });
+      stored.set(
+        target.storageKey!,
+        gzipSync(Buffer.from(JSON.stringify(parsed), 'utf8'))
+      );
+      return target;
+    }
+
+    it('leaves the database untouched on apply failure (no re-apply of PRE_RESTORE), keeps writes made after the PRE_RESTORE snapshot, and logs BACKUP_RESTORE_ROLLED_BACK', async () => {
+      await seedAdmin();
+      await seedDepartment('Kepegawaian');
+      const storage = createMemoryStorage();
+      const target = await brokenTarget(storage);
+      await seedDepartment('Keuangan');
+      // A concurrent writer commits after the PRE_RESTORE snapshot was taken.
+      const baseUpload = storage.upload as ReturnType<typeof vi.fn>;
+      const impl = baseUpload.getMockImplementation()!;
+      baseUpload.mockImplementation(async (arg: never) => {
+        const result = await impl(arg);
+        await seedDepartment('DitulisSetelahSnapshot');
+        return result;
+      });
+
+      await expect(
+        restoreFromBackup({
+          backupJobId: target.id,
+          actorUserId: ADMIN_USER.id,
+          deps: { storage },
+        })
+      ).rejects.toBeInstanceOf(RestoreRolledBackError);
+
+      const depts = await ctx.db.select().from(departments);
+      expect(depts.map((d) => d.name).sort()).toEqual([
+        'DitulisSetelahSnapshot',
+        'Kepegawaian',
+        'Keuangan',
+      ]);
+      const pre = (await ctx.db.select().from(backupJobs)).find(
+        (j) => j.triggerType === 'PRE_RESTORE'
+      );
+      expect(pre?.status).toBe('BERHASIL');
+      expect(mockRecordAuditLog).toHaveBeenCalledWith(
+        expect.objectContaining({ action: 'BACKUP_RESTORE_ROLLED_BACK' })
+      );
+      expect(await lockRows()).toEqual([]);
+    });
+
+    it('rejects an invalid target snapshot as a validation error and leaves the data as-is', async () => {
       await seedAdmin();
       await seedDepartment('Kepegawaian');
       const storage = createMemoryStorage();
@@ -501,17 +549,10 @@ describe('Backup & Restore Engine', () => {
           actorUserId: ADMIN_USER.id,
           deps: { storage },
         })
-      ).rejects.toBeInstanceOf(RestoreRolledBackError);
+      ).rejects.toBeInstanceOf(BackupValidationError);
 
       const depts = await ctx.db.select().from(departments);
       expect(depts.map((d) => d.name).sort()).toEqual(['Kepegawaian', 'Keuangan']);
-      const pre = (await ctx.db.select().from(backupJobs)).find(
-        (j) => j.triggerType === 'PRE_RESTORE'
-      );
-      expect(pre?.status).toBe('BERHASIL');
-      expect(mockRecordAuditLog).toHaveBeenCalledWith(
-        expect.objectContaining({ action: 'BACKUP_RESTORE_ROLLED_BACK' })
-      );
       expect(await lockRows()).toEqual([]);
     });
 
@@ -729,7 +770,7 @@ describe('Backup & Restore Engine', () => {
       );
     });
 
-    it('POST /api/backups/[id]/restore validates the body, returns 500 with rolledBack on rollback, and 200 on a clean restore', async () => {
+    it('POST /api/backups/[id]/restore validates the body, returns 400 for an invalid snapshot, 500 with rolledBack on apply failure, and 200 on a clean restore', async () => {
       mockRequireApiSession.mockResolvedValue({ user: ADMIN_USER });
       await seedAdmin();
       const storage = createMemoryStorage();
@@ -750,7 +791,18 @@ describe('Backup & Restore Engine', () => {
       expect((await call('not-a-uuid', { confirm: true })).status).toBe(400);
       expect((await call(MISSING_ID, { confirm: true })).status).toBe(404);
 
+      const original = stored.get(target.storageKey!)!;
       stored.set(target.storageKey!, Buffer.from('corrupt'));
+      const invalid = await call(target.id, { confirm: true });
+      expect(invalid.status).toBe(400);
+      expect(await invalid.json()).toEqual({ error: 'Format file backup tidak valid' });
+
+      const parsed = JSON.parse(gunzipSync(original).toString('utf8'));
+      parsed.tables.users.push({ ...parsed.tables.users[0] });
+      stored.set(
+        target.storageKey!,
+        gzipSync(Buffer.from(JSON.stringify(parsed), 'utf8'))
+      );
       const rolledBack = await call(target.id, { confirm: true });
       expect(rolledBack.status).toBe(500);
       expect(await rolledBack.json()).toEqual({

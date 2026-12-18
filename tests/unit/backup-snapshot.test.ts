@@ -285,6 +285,41 @@ describe("restoreSnapshot", () => {
     expect(rows.map((r) => r.tokenHash)).toEqual(["a"]);
   });
 
+  it("does not depend on the users -> sessions FK cascade (foreign_keys = OFF)", async () => {
+    await seed();
+    const snapshot = await createSnapshot(db);
+    await db.insert(sessions).values({
+      userId: ADMIN_ID,
+      tokenHash: "a",
+      expiresAt: new Date(Date.now() + 5000),
+    });
+
+    // The primary connection is the one the next transaction borrows.
+    await db.$client.execute("PRAGMA foreign_keys = OFF");
+    const probe = await db.$client.transaction("write");
+    const fk = await probe.execute("PRAGMA foreign_keys");
+    await probe.rollback();
+    probe.close();
+    expect(Number(fk.rows[0].foreign_keys)).toBe(0);
+    await db.$client.execute("PRAGMA foreign_keys = OFF");
+
+    await restoreSnapshot(db, snapshot);
+
+    const rows = await db.select().from(sessions);
+    expect(rows.map((r) => r.tokenHash)).toEqual(["a"]);
+  });
+
+  it("creates the same snapshot through the remote read-transaction path", async () => {
+    await seed();
+    const real = db.$client;
+    const remoteLike = {
+      $client: { protocol: "https", transaction: (m: "read") => real.transaction(m) },
+    } as unknown as Database;
+    const viaRead = JSON.parse(gunzipSync(await createSnapshot(remoteLike)).toString());
+    const viaTx = JSON.parse(gunzipSync(await createSnapshot(db)).toString());
+    expect(viaRead.tables).toEqual(viaTx.tables);
+  });
+
   it("rejects when a later table has a NOT NULL violation and leaves the database untouched (Review Focus #2)", async () => {
     await seed();
     const original = await createSnapshot(db);

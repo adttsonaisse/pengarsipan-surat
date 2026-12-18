@@ -155,6 +155,50 @@ async function insertRawRows(
   }
 }
 
+function quoteIdent(name: string): string {
+  return `"${name.replace(/"/g, '""')}"`;
+}
+
+/**
+ * Reads every table in one consistent snapshot. Remote libSQL uses a read transaction so a
+ * backup never blocks writers. A local `file:` database keeps the serialised write-queue path:
+ * the native driver is synchronous, so a reader holding a lock while writers wait on the busy
+ * handler would block the event loop.
+ */
+async function readAllTables(
+  db: Database,
+  tables: TableInfo[]
+): Promise<Record<string, RawRow[]>> {
+  if (db.$client.protocol === 'file') {
+    return withImmediateTx(db, async (tx) => {
+      const result: Record<string, RawRow[]> = {};
+      for (const info of tables) result[info.name] = await readRawRows(tx, info);
+      return result;
+    });
+  }
+  const tx = await db.$client.transaction('read');
+  try {
+    const result: Record<string, RawRow[]> = {};
+    for (const info of tables) {
+      const cols = info.columns.map((c) => quoteIdent(c.name)).join(', ');
+      const rs = await tx.execute(
+        `SELECT ${cols} FROM ${quoteIdent(info.name)} ORDER BY rowid`
+      );
+      result[info.name] = rs.rows.map((row) => {
+        const out: RawRow = {};
+        for (const col of info.columns) {
+          const v = (row as unknown as Record<string, unknown>)[col.name];
+          out[col.name] = v ?? null;
+        }
+        return out;
+      });
+    }
+    return result;
+  } finally {
+    tx.close();
+  }
+}
+
 /**
  * Serialises every data table into a gzip JSON snapshot. Values are the raw stored SQLite
  * values (timestamps as epoch milliseconds, booleans as 0/1, json columns as their JSON text),
@@ -163,11 +207,7 @@ async function insertRawRows(
  */
 export async function createSnapshot(db: Database): Promise<Buffer> {
   const tables = snapshotTables();
-  const data = await withImmediateTx(db, async (tx) => {
-    const result: Record<string, RawRow[]> = {};
-    for (const info of tables) result[info.name] = await readRawRows(tx, info);
-    return result;
-  });
+  const data = await readAllTables(db, tables);
   const payload = {
     format: SNAPSHOT_FORMAT,
     version: SNAPSHOT_VERSION,
@@ -304,8 +344,8 @@ function validateTables(
  * ASSUMPTION to smoke-test on deploy: an interactive transaction over Hrana on remote Turso
  * behaves like the local file transaction (atomic multi-statement rollback, FKs enforced).
  *
- * `sessions` are excluded from snapshots, but deleting `users` cascades to them. Sessions of
- * users that still exist after the restore are therefore re-inserted so the admin running the
+ * `sessions` are excluded from snapshots and are cleared explicitly first. Sessions of
+ * users that still exist after the restore are then re-inserted so the admin running the
  * restore (and everyone else) stays signed in.
  */
 export async function restoreSnapshot(
@@ -321,6 +361,9 @@ export async function restoreSnapshot(
   await withImmediateTx(db, async (tx) => {
     const keptSessions = await readRawRows(tx, sessionsInfo);
 
+    // Do not rely on the users -> sessions FK cascade (a connection without foreign_keys
+    // enforcement would otherwise hit PK conflicts when kept sessions are re-inserted).
+    await tx.run(sql`DELETE FROM sessions`);
     for (const info of [...ordered].reverse()) {
       await tx.run(sql`DELETE FROM ${sql.identifier(info.name)}`);
     }
