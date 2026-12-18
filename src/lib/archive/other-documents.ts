@@ -402,10 +402,13 @@ export async function listOtherDocuments(
       items: [],
       total: 0,
       totalAll,
-      page: normalized.page,
+      page: 1,
       pageSize: normalized.pageSize,
     };
   }
+
+  const totalPages = Math.max(1, Math.ceil(total / normalized.pageSize));
+  const page = Math.min(Math.max(1, normalized.page), totalPages);
 
   const rows = await db
     .select(otherDocumentListSelection)
@@ -415,13 +418,13 @@ export async function listOtherDocuments(
     .where(whereClause)
     .orderBy(desc(otherDocuments.recordedAt), desc(otherDocuments.id))
     .limit(normalized.pageSize)
-    .offset((normalized.page - 1) * normalized.pageSize);
+    .offset((page - 1) * normalized.pageSize);
 
   return {
     items: rows.map(mapJoinedRowToListItem),
     total,
     totalAll,
-    page: normalized.page,
+    page,
     pageSize: normalized.pageSize,
   };
 }

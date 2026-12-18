@@ -26,6 +26,7 @@ vi.mock('@/db', () => ({
 import {
   computeAggregatedDispositionStatus,
   createLetterSchema,
+  listLetters,
   updateLetterSchema,
 } from '@/lib/archive/letters';
 import { buildLettersExcelBuffer } from '@/lib/archive/excel-export';
@@ -1234,5 +1235,73 @@ describe('Letters & Export API Routes', () => {
       expect(sheet!.getRow(2).getCell(8).value).toBe('Belum didisposisi');
       expect(sheet!.getRow(2).getCell(10).value).toBe('PDF');
     });
+  });
+});
+
+describe('listLetters page clamping', () => {
+  beforeEach(() => {
+    mockDbSelect.mockReset();
+  });
+
+  function queueSelects(total: number) {
+    mockDbSelect.mockReturnValueOnce({
+      from: vi.fn().mockReturnValue({
+        where: vi.fn().mockReturnValue({
+          groupBy: vi.fn().mockResolvedValue([]),
+        }),
+      }),
+    });
+    mockDbSelect.mockReturnValueOnce({
+      from: vi.fn().mockReturnValue({
+        where: vi.fn().mockResolvedValue([{ count: total }]),
+      }),
+    });
+    const offset = vi.fn().mockResolvedValue([]);
+    mockDbSelect.mockReturnValueOnce({
+      from: vi.fn().mockReturnValue({
+        innerJoin: vi.fn().mockReturnValue({
+          innerJoin: vi.fn().mockReturnValue({
+            where: vi.fn().mockReturnValue({
+              orderBy: vi.fn().mockReturnValue({
+                limit: vi.fn().mockReturnValue({ offset }),
+              }),
+            }),
+          }),
+        }),
+      }),
+    });
+    mockDbSelect.mockReturnValueOnce({
+      from: vi.fn().mockReturnValue({
+        innerJoin: vi.fn().mockReturnValue({
+          where: vi.fn().mockResolvedValue([]),
+        }),
+      }),
+    });
+    return offset;
+  }
+
+  it('clamps a page beyond totalPages to the last page', async () => {
+    const offset = queueSelects(25);
+    const result = await listLetters({ letterType: 'MASUK', page: 99, pageSize: 10 });
+    expect(result.page).toBe(3);
+    expect(offset).toHaveBeenCalledWith(20);
+  });
+
+  it('reports page 1 for an empty result set', async () => {
+    mockDbSelect.mockReturnValueOnce({
+      from: vi.fn().mockReturnValue({
+        where: vi.fn().mockReturnValue({
+          groupBy: vi.fn().mockResolvedValue([]),
+        }),
+      }),
+    });
+    mockDbSelect.mockReturnValueOnce({
+      from: vi.fn().mockReturnValue({
+        where: vi.fn().mockResolvedValue([{ count: 0 }]),
+      }),
+    });
+    const result = await listLetters({ letterType: 'MASUK', page: 7, pageSize: 10 });
+    expect(result.page).toBe(1);
+    expect(result.items).toEqual([]);
   });
 });

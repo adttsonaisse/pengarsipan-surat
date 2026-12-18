@@ -474,6 +474,13 @@ function DispositionModalDialog({
                       setRecipientQuery(event.target.value);
                       setDropdownOpen(true);
                     }}
+                    onKeyDown={(event) => {
+                      // No option is keyboard-highlighted in this combobox, so Enter
+                      // must never submit the surrounding form.
+                      if (event.key === 'Enter') {
+                        event.preventDefault();
+                      }
+                    }}
                     disabled={isSubmitting}
                     placeholder={
                       allSelected

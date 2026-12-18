@@ -438,6 +438,29 @@ describe('Backup & Restore Engine', () => {
       expect(caught).toBeDefined();
       expect(caught?.message).not.toContain('super_secret_pw');
       expect(caught?.message).toContain('pg_dump: error:');
+      expect(caught).not.toHaveProperty('cause');
+      expect(JSON.stringify(Object.getOwnPropertyNames(caught!))).not.toContain(
+        'cause'
+      );
+      const serialized = [
+        caught?.message,
+        caught?.stack?.split('\n')[0],
+        ...Object.values(caught as unknown as Record<string, unknown>).map(String),
+      ].join('\n');
+      expect(serialized).not.toContain('super_secret_pw');
+      expect(serialized).not.toContain(
+        'postgresql://earsip:super_secret_pw@localhost:5432/earsip'
+      );
+    });
+
+    it('applies an explicit 10 MiB maxBuffer to pg_dump and pg_restore', async () => {
+      await dumpDb('/tmp/test-out.dump');
+      await restoreDb('/tmp/test-in.dump');
+      const options = mockExecFile.mock.calls.map((call) => call[2]);
+      expect(options).toHaveLength(2);
+      for (const opt of options) {
+        expect(opt).toMatchObject({ maxBuffer: 10 * 1024 * 1024 });
+      }
     });
   });
 
