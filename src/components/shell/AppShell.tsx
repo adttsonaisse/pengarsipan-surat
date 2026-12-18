@@ -10,18 +10,27 @@ import { Sidebar } from './Sidebar';
 export function AppShell({
   user,
   maxUploadSizeMb = 25,
+  uploadTransport = 'multipart',
+  pdfCompressionEnabled = false,
   unreadDispositionCount = 0,
   unreadNotificationCount = 0,
   children,
 }: {
   user: SessionUser;
   maxUploadSizeMb?: number;
+  uploadTransport?: 'blob' | 'multipart';
+  pdfCompressionEnabled?: boolean;
   unreadDispositionCount?: number;
   unreadNotificationCount?: number;
   children: ReactNode;
 }) {
   return (
-    <UploadModalProvider maxUploadSizeMb={maxUploadSizeMb}>
+    <UploadModalProvider
+      maxUploadSizeMb={maxUploadSizeMb}
+      uploadTransport={uploadTransport}
+      pdfCompressionEnabled={pdfCompressionEnabled}
+      userId={user.id}
+    >
       <div className="flex min-h-screen bg-[#f8fafc] text-[#0f172a]">
         <Sidebar
           user={user}

@@ -13,6 +13,7 @@ import {
   isPdfCompressionEnabled,
   PdfCompressionError,
 } from '@/lib/upload/compress-pdf';
+import { getBlobStoreId, transitPrefixFor } from '@/lib/upload/config';
 import { validateUploadedFile } from '@/lib/upload/validate';
 
 const DEFAULT_SETTINGS_ID = 'default';
@@ -71,20 +72,29 @@ export async function getMaxUploadSizeMb(): Promise<number> {
 }
 
 /**
- * SSRF guard: only https URLs on a Vercel Blob public host (parsed hostname suffix match).
+ * SSRF + ownership guard: https only, hostname exactly `<storeId>.public.blob.vercel-storage.com`
+ * (this app's store, parsed hostname compared lowercase), and a pathname directly under
+ * `/uploads/<actorUserId>/`.
  */
-export function isAllowedBlobUrl(raw: string): boolean {
+export function isAllowedBlobUrl(
+  raw: string,
+  storeId: string,
+  actorUserId: string
+): boolean {
   let url: URL;
   try {
     url = new URL(raw);
   } catch {
     return false;
   }
-  return (
-    url.protocol === 'https:' &&
-    url.hostname.length > BLOB_HOST_SUFFIX.length &&
-    url.hostname.endsWith(BLOB_HOST_SUFFIX)
-  );
+  if (url.protocol !== 'https:') return false;
+  if (url.hostname.toLowerCase() !== `${storeId.toLowerCase()}${BLOB_HOST_SUFFIX}`) {
+    return false;
+  }
+  const prefix = `/${transitPrefixFor(actorUserId)}`;
+  if (!url.pathname.startsWith(prefix)) return false;
+  const rest = url.pathname.slice(prefix.length);
+  return rest.length > 0 && !rest.includes('/');
 }
 
 /**
@@ -224,15 +234,22 @@ async function readCapped(response: Response, maxBytes: number): Promise<Buffer>
 /**
  * Server-side ingest of a file the browser uploaded to Vercel Blob.
  *
- * Vercel Blob only offers `public` access for this flow: the URL has a random suffix and the
- * blob is deleted right after ingest (in `finally`), so the exposure window is brief but real.
+ * Transit blobs use `access: 'public'` by design choice (@vercel/blob 3 also supports
+ * `private`): the URL carries a random suffix, the blob is deleted right after ingest (in
+ * `finally`), and the cleanup cron sweeps anything abandoned after 2 hours. The exposure window
+ * is brief but real.
  */
 export async function ingestBlobUpload(input: {
   blobUrl: string;
   originalFilename: string;
   actorUserId: string;
 }): Promise<IngestResult> {
-  if (!isAllowedBlobUrl(input.blobUrl)) {
+  const storeId = getBlobStoreId();
+  if (!storeId) {
+    console.error('[uploads] BLOB_READ_WRITE_TOKEN missing or malformed');
+    return fail(500, 'Gagal memproses unggahan', 'BLOB_CONFIG_ERROR');
+  }
+  if (!isAllowedBlobUrl(input.blobUrl, storeId, input.actorUserId)) {
     return fail(400, 'URL unggahan tidak valid', 'INVALID_BLOB_URL');
   }
 

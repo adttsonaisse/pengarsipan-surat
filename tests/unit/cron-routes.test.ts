@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 const sweep = vi.fn();
 const tick = vi.fn();
 const cleanup = vi.fn();
+const blobSweep = vi.fn();
 
 vi.mock('@/lib/backup/stale-jobs', () => ({
   sweepStaleBackupJobs: (...a: unknown[]) => sweep(...a),
@@ -12,6 +13,9 @@ vi.mock('@/lib/backup/auto-backup-tick', () => ({
 }));
 vi.mock('@/lib/upload/cleanup-orphans', () => ({
   cleanupOrphanedUploads: (...a: unknown[]) => cleanup(...a),
+}));
+vi.mock('@/lib/upload/sweep-transit-blobs', () => ({
+  sweepTransitBlobs: (...a: unknown[]) => blobSweep(...a),
 }));
 vi.mock('next/server', async (orig) => ({
   ...(await orig<typeof import('next/server')>()),
@@ -33,6 +37,7 @@ beforeEach(() => {
   sweep.mockReset().mockResolvedValue(2);
   tick.mockReset().mockResolvedValue(true);
   cleanup.mockReset().mockResolvedValue({ deletedCount: 3 });
+  blobSweep.mockReset().mockResolvedValue({ blobsSwept: 4 });
 });
 afterEach(() => {
   delete process.env.CRON_SECRET;
@@ -114,7 +119,7 @@ describe('GET /api/cron/cleanup-orphans', () => {
   it('runs cleanup with 24h and returns deletedCount', async () => {
     const res = await cleanupGET(req('Bearer topsecret'));
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ deletedCount: 3 });
+    expect(await res.json()).toEqual({ deletedCount: 3, blobsSwept: 4 });
     expect(cleanup).toHaveBeenCalledWith(24);
   });
 

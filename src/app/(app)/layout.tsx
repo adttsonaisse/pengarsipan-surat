@@ -5,6 +5,7 @@ import { db } from '@/db';
 import { notifications, systemSettings } from '@/db/schema';
 import { getSessionUser, type SessionUser } from '@/lib/auth/session';
 import { getUnreadDispositionCount } from '@/lib/dispositions/service';
+import { getUploadClientConfig } from '@/lib/upload/config';
 import { AppShell } from '@/components/shell/AppShell';
 
 type ShellMetadata = {
@@ -96,11 +97,14 @@ async function AuthenticatedShell({ children }: { children: ReactNode }) {
   }
 
   const meta = await loadShellMetadata(user);
+  const uploadConfig = getUploadClientConfig();
 
   return (
     <AppShell
       user={user}
       maxUploadSizeMb={meta.maxUploadSizeMb}
+      uploadTransport={uploadConfig.uploadTransport}
+      pdfCompressionEnabled={uploadConfig.pdfCompressionEnabled}
       unreadDispositionCount={meta.unreadDispositionCount}
       unreadNotificationCount={meta.unreadNotificationCount}
     >

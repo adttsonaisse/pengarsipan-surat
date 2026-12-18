@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { requireApiSession } from '@/lib/auth/rbac';
+import { getUploadTransport } from '@/lib/upload/config';
 import { normalizeUploadedFilename } from '@/lib/upload/file-route-helpers';
 import {
   ingestBlobUpload,
@@ -29,7 +30,7 @@ async function handleBlobIngest(
   actorUserId: string
 ): Promise<NextResponse> {
   // The fetch-by-URL path exists only for the Vercel Blob transport.
-  if (process.env.UPLOAD_TRANSPORT !== 'blob') {
+  if (getUploadTransport() !== 'blob') {
     return invalidPayload();
   }
 

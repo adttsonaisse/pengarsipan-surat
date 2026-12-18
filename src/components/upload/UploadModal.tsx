@@ -26,13 +26,8 @@ import {
   type UploadedFileAsset,
   type UploadItemStatus,
 } from './batch-summary';
-import { upload as uploadToBlob } from '@vercel/blob/client';
 import { useUploadModal } from './UploadModalContext';
-import {
-  IS_BLOB_UPLOAD,
-  PDF_COMPRESSION_ENABLED,
-  PDF_COMPRESSION_NOTE,
-} from './upload-config';
+import { pdfCompressionNote, uploadFile } from './upload-file';
 
 type UploadErrorCode =
   | 'INVALID_FORMAT'
@@ -135,6 +130,9 @@ export function UploadModal() {
     closeUploadModal,
     setUploadedQueue,
     maxUploadSizeMb,
+    uploadTransport,
+    pdfCompressionEnabled,
+    userId,
   } = useUploadModal();
 
   const [entries, setEntries] = useState<QueueEntry[]>([]);
@@ -182,11 +180,12 @@ export function UploadModal() {
 
       // With Blob transport the browser first uploads the raw file (real progress), then the
       // server ingests it. Compression only shows when it actually runs on the server.
-      const showCompressing = isPdf && PDF_COMPRESSION_ENABLED;
+      const isBlob = uploadTransport === 'blob';
+      const showCompressing = isPdf && pdfCompressionEnabled;
       const initialStatus: UploadItemStatus =
-        showCompressing && !IS_BLOB_UPLOAD ? 'compressing' : 'uploading';
-      const startProgress = IS_BLOB_UPLOAD ? 2 : showCompressing ? 14 : 28;
-      const maxSimulated = IS_BLOB_UPLOAD ? 92 : showCompressing ? 90 : 88;
+        showCompressing && !isBlob ? 'compressing' : 'uploading';
+      const startProgress = isBlob ? 2 : showCompressing ? 14 : 28;
+      const maxSimulated = isBlob ? 92 : showCompressing ? 90 : 88;
 
       setEntries((prev) =>
         prev.map((item) =>
@@ -226,58 +225,40 @@ export function UploadModal() {
         activeIntervalsRef.current.set(localId, intervalId);
       };
 
+      if (!isBlob) {
+        startSimulatedProgress();
+      }
+
       try {
-        let response: Response;
-        if (IS_BLOB_UPLOAD) {
-          // Browser → Vercel Blob directly (bypasses the 4.5 MB function body limit); the server
-          // then fetches, validates, stores and deletes the blob.
-          const blob = await uploadToBlob(`uploads/${file.name}`, file, {
-            access: 'public',
-            handleUploadUrl: '/api/uploads/blob-token',
-            contentType: file.type,
-            abortSignal: controller.signal,
-            onUploadProgress: ({ percentage }) => {
-              const mapped = 2 + Math.round(percentage * 0.68);
-              setEntries((prev) =>
-                prev.map((item) =>
-                  item.localId === localId
-                    ? { ...item, progress: Math.max(item.progress, mapped) }
-                    : item
-                )
-              );
-            },
-          });
-          setEntries((prev) =>
-            prev.map((item) =>
-              item.localId === localId
-                ? {
-                    ...item,
-                    status: showCompressing ? 'compressing' : 'uploading',
-                    progress: Math.max(item.progress, 72),
-                  }
-                : item
-            )
-          );
-          startSimulatedProgress();
-          response = await fetch('/api/uploads', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              blobUrl: blob.url,
-              originalFilename: file.name,
-            }),
-            signal: controller.signal,
-          });
-        } else {
-          startSimulatedProgress();
-          const formData = new FormData();
-          formData.append('file', file);
-          response = await fetch('/api/uploads', {
-            method: 'POST',
-            body: formData,
-            signal: controller.signal,
-          });
-        }
+        const response = await uploadFile(file, {
+          transport: uploadTransport,
+          userId,
+          signal: controller.signal,
+          onTransferProgress: (percentage) => {
+            const mapped = 2 + Math.round(percentage * 0.68);
+            setEntries((prev) =>
+              prev.map((item) =>
+                item.localId === localId
+                  ? { ...item, progress: Math.max(item.progress, mapped) }
+                  : item
+              )
+            );
+          },
+          onServerPhase: () => {
+            setEntries((prev) =>
+              prev.map((item) =>
+                item.localId === localId
+                  ? {
+                      ...item,
+                      status: showCompressing ? 'compressing' : 'uploading',
+                      progress: Math.max(item.progress, 72),
+                    }
+                  : item
+              )
+            );
+            startSimulatedProgress();
+          },
+        });
 
         const payload = (await response.json().catch(() => null)) as {
           fileAsset?: UploadedFileAsset;
@@ -368,7 +349,7 @@ export function UploadModal() {
         pumpQueueRef.current();
       }
     },
-    [clearEntryTimers]
+    [clearEntryTimers, uploadTransport, pdfCompressionEnabled, userId]
   );
 
   const pumpQueue = useCallback(() => {
@@ -693,7 +674,7 @@ export function UploadModal() {
               Format didukung: <span className="font-semibold">PDF</span>,{' '}
               <span className="font-semibold">JPG</span> · Maks.{' '}
               <span className="font-semibold">{maxUploadSizeMb} MB</span> per
-              file ({PDF_COMPRESSION_NOTE})
+              file ({pdfCompressionNote(pdfCompressionEnabled)})
             </p>
           </div>
 

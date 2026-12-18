@@ -1,6 +1,10 @@
 'use client';
 
-import { PDF_COMPRESSION_NOTE } from '@/components/upload/upload-config';
+import { useUploadModal } from '@/components/upload/UploadModalContext';
+import {
+  pdfCompressionNote,
+  uploadFile,
+} from '@/components/upload/upload-file';
 import {
   useEffect,
   useMemo,
@@ -124,6 +128,7 @@ function OtherDocFormDrawerBody({
     });
 
   const [isUploading, setIsUploading] = useState(false);
+  const { uploadTransport, pdfCompressionEnabled, userId } = useUploadModal();
   const [uploadProgress, setUploadProgress] = useState(0);
   const [uploadingFilename, setUploadingFilename] = useState<string | null>(
     null
@@ -246,13 +251,17 @@ function OtherDocFormDrawerBody({
     }, 220);
 
     try {
-      const formData = new FormData();
-      formData.append('file', file);
-
-      const response = await fetch('/api/uploads', {
-        method: 'POST',
-        body: formData,
+      const response = await uploadFile(file, {
+        transport: uploadTransport,
+        userId,
         signal: controller.signal,
+        onTransferProgress: (percentage) => {
+          const mapped = 4 + Math.round(percentage * 0.66);
+          setUploadProgress((prev) => Math.max(prev, mapped));
+        },
+        onServerPhase: () => {
+          setUploadProgress((prev) => Math.max(prev, 72));
+        },
       });
 
       const payload = (await response.json().catch(() => null)) as {
@@ -687,7 +696,7 @@ function OtherDocFormDrawerBody({
                       </span>
                     </p>
                     <p className="mt-1 text-[11px] text-[#64748b]">
-                      PDF atau JPG · {PDF_COMPRESSION_NOTE}
+                      PDF atau JPG · {pdfCompressionNote(pdfCompressionEnabled)}
                     </p>
                   </div>
                 )}

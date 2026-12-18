@@ -1,12 +1,24 @@
 import { handleUpload, type HandleUploadBody } from '@vercel/blob/client';
 import { NextResponse, type NextRequest } from 'next/server';
 import { requireApiSession } from '@/lib/auth/rbac';
+import { getUploadTransport, transitPrefixFor } from '@/lib/upload/config';
 import { getMaxUploadSizeMb } from '@/lib/upload/ingest';
 
-const UPLOAD_ROLES = ['ADMIN', 'STAF_TU'] as const;
 const BYTES_PER_MB = 1024 * 1024;
 
 export async function POST(request: NextRequest): Promise<Response> {
+  if (getUploadTransport() !== 'blob') {
+    return NextResponse.json(
+      { error: 'Payload upload tidak valid', code: 'INVALID_REQUEST' },
+      { status: 400 }
+    );
+  }
+
+  const auth = await requireApiSession(['ADMIN', 'STAF_TU']);
+  if ('response' in auth) {
+    return auth.response;
+  }
+
   let body: HandleUploadBody;
   try {
     body = (await request.json()) as HandleUploadBody;
@@ -17,20 +29,29 @@ export async function POST(request: NextRequest): Promise<Response> {
     );
   }
 
-  // The completion callback comes from Vercel's servers (no session) and is signature-verified
-  // by handleUpload; only token generation (browser) requires an authenticated session.
-  if (body?.type === 'blob.generate-client-token') {
-    const auth = await requireApiSession([...UPLOAD_ROLES]);
-    if ('response' in auth) {
-      return auth.response;
-    }
+  // Only token generation is served. No `onUploadCompleted` is registered, so no callback URL
+  // is embedded in the token and the client POSTs /api/uploads itself after the transfer.
+  if (body?.type !== 'blob.generate-client-token') {
+    return NextResponse.json(
+      { error: 'Payload upload tidak valid', code: 'INVALID_REQUEST' },
+      { status: 400 }
+    );
   }
+
+  const requiredPrefix = transitPrefixFor(auth.user.id);
 
   try {
     const result = await handleUpload({
       request,
       body,
-      onBeforeGenerateToken: async () => {
+      onBeforeGenerateToken: async (pathname) => {
+        if (
+          !pathname.startsWith(requiredPrefix) ||
+          pathname.length === requiredPrefix.length ||
+          pathname.includes('..')
+        ) {
+          throw new Error('Pathname unggahan tidak valid');
+        }
         const maxUploadSizeMb = await getMaxUploadSizeMb();
         return {
           allowedContentTypes: ['application/pdf', 'image/jpeg'],
@@ -38,9 +59,6 @@ export async function POST(request: NextRequest): Promise<Response> {
           addRandomSuffix: true,
         };
       },
-      // Intentionally a no-op: the client POSTs /api/uploads itself, and this callback is not
-      // reliable in local dev (Vercel cannot reach localhost).
-      onUploadCompleted: async () => {},
     });
     return NextResponse.json(result);
   } catch {

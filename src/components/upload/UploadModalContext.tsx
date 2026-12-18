@@ -20,6 +20,9 @@ export type UploadModalContextValue = {
   setUploadedQueue: Dispatch<SetStateAction<UploadedFileAsset[]>>;
   clearQueue: () => void;
   maxUploadSizeMb: number;
+  uploadTransport: 'blob' | 'multipart';
+  pdfCompressionEnabled: boolean;
+  userId: string;
 };
 
 const UploadModalContext = createContext<UploadModalContextValue | null>(null);
@@ -27,9 +30,15 @@ const UploadModalContext = createContext<UploadModalContextValue | null>(null);
 export function UploadModalProvider({
   children,
   maxUploadSizeMb = 25,
+  uploadTransport = 'multipart',
+  pdfCompressionEnabled = false,
+  userId,
 }: {
   children: ReactNode;
   maxUploadSizeMb?: number;
+  uploadTransport?: 'blob' | 'multipart';
+  pdfCompressionEnabled?: boolean;
+  userId: string;
 }) {
   const [isOpen, setIsOpen] = useState(false);
   const [uploadedQueue, setUploadedQueue] = useState<UploadedFileAsset[]>([]);
@@ -55,6 +64,9 @@ export function UploadModalProvider({
       setUploadedQueue,
       clearQueue,
       maxUploadSizeMb,
+      uploadTransport,
+      pdfCompressionEnabled,
+      userId,
     }),
     [
       isOpen,
@@ -63,6 +75,9 @@ export function UploadModalProvider({
       uploadedQueue,
       clearQueue,
       maxUploadSizeMb,
+      uploadTransport,
+      pdfCompressionEnabled,
+      userId,
     ]
   );
 

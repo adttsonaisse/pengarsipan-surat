@@ -32,7 +32,12 @@ import { POST as tokenPost } from '@/app/api/uploads/blob-token/route';
 import { isAllowedBlobUrl } from '@/lib/upload/ingest';
 
 const PDF = Buffer.from('%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF');
-const BLOB_URL = 'https://abc123.public.blob.vercel-storage.com/scan-Xy12.pdf';
+const STORE = 'abc123';
+const TOKEN = `vercel_blob_rw_${STORE}_secretsecret`;
+let BLOB_URL = '';
+let USER_ID = '';
+const blobUrlFor = (uid: string, host = `${STORE}.public.blob.vercel-storage.com`) =>
+  `https://${host}/uploads/${uid}/0b6f-Xy12.pdf`;
 
 const STAF: SessionUser = {
   id: '',
@@ -79,6 +84,7 @@ describe('blob ingest via POST /api/uploads', () => {
     mockHandleUpload.mockReset();
     process.env.UPLOAD_TRANSPORT = 'blob';
     process.env.PDF_COMPRESSION = 'off';
+    process.env.BLOB_READ_WRITE_TOKEN = TOKEN;
     const [u] = await db
       .insert(users)
       .values({
@@ -89,6 +95,8 @@ describe('blob ingest via POST /api/uploads', () => {
         role: 'STAF_TU',
       })
       .returning();
+    USER_ID = u!.id;
+    BLOB_URL = blobUrlFor(USER_ID);
     mockRequireApiSession.mockResolvedValue({ user: { ...STAF, id: u!.id } });
   });
 
@@ -96,6 +104,7 @@ describe('blob ingest via POST /api/uploads', () => {
     vi.unstubAllGlobals();
     delete process.env.UPLOAD_TRANSPORT;
     delete process.env.PDF_COMPRESSION;
+    delete process.env.BLOB_READ_WRITE_TOKEN;
   });
 
   it('rejects a non-blob host with 400 and never fetches', async () => {
@@ -109,14 +118,39 @@ describe('blob ingest via POST /api/uploads', () => {
     expect(mockDel).not.toHaveBeenCalled();
   });
 
-  it('SSRF guard: exact suffix on parsed hostname, https only', () => {
-    expect(isAllowedBlobUrl(BLOB_URL)).toBe(true);
-    expect(isAllowedBlobUrl('http://a.public.blob.vercel-storage.com/x.pdf')).toBe(false);
-    expect(isAllowedBlobUrl('https://evil.com/.public.blob.vercel-storage.com/x')).toBe(false);
-    expect(isAllowedBlobUrl('https://a.public.blob.vercel-storage.com.evil.com/x')).toBe(false);
-    expect(isAllowedBlobUrl('https://user@evil.com#.public.blob.vercel-storage.com')).toBe(false);
-    expect(isAllowedBlobUrl('https://public.blob.vercel-storage.com/x')).toBe(false);
-    expect(isAllowedBlobUrl('not a url')).toBe(false);
+  it('SSRF/ownership guard: exact store host, https, own prefix only', () => {
+    const ok = (u: string) => isAllowedBlobUrl(u, STORE, USER_ID);
+    expect(ok(BLOB_URL)).toBe(true);
+    expect(ok(BLOB_URL.replace('https:', 'http:'))).toBe(false);
+    expect(ok(blobUrlFor(USER_ID, 'other.public.blob.vercel-storage.com'))).toBe(false);
+    expect(ok(blobUrlFor(USER_ID, `${STORE}.public.blob.vercel-storage.com.evil.com`))).toBe(false);
+    expect(ok(`https://evil.com/.public.blob.vercel-storage.com/uploads/${USER_ID}/x.pdf`)).toBe(false);
+    expect(ok(blobUrlFor('other-user'))).toBe(false);
+    expect(ok(`https://${STORE}.public.blob.vercel-storage.com/uploads/${USER_ID}/a/b.pdf`)).toBe(false);
+    expect(ok(`https://${STORE}.public.blob.vercel-storage.com/other/${USER_ID}/x.pdf`)).toBe(false);
+    expect(ok('not a url')).toBe(false);
+  });
+
+  it('rejects a blob from another store or another user prefix with 400, no fetch, no del', async () => {
+    const fetchFn = stubFetch(PDF);
+    for (const url of [
+      blobUrlFor(USER_ID, 'other.public.blob.vercel-storage.com'),
+      blobUrlFor('someone-else'),
+    ]) {
+      const res = await uploadPost(jsonReq({ blobUrl: url, originalFilename: 'x.pdf' }));
+      expect(res.status).toBe(400);
+      expect((await res.json()).error).toBe('URL unggahan tidak valid');
+    }
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(mockDel).not.toHaveBeenCalled();
+  });
+
+  it('returns a generic 500 when the Blob token is missing in blob mode', async () => {
+    delete process.env.BLOB_READ_WRITE_TOKEN;
+    const fetchFn = stubFetch(PDF);
+    const res = await uploadPost(jsonReq({ blobUrl: BLOB_URL, originalFilename: 'x.pdf' }));
+    expect(res.status).toBe(500);
+    expect(fetchFn).not.toHaveBeenCalled();
   });
 
   it('stores a valid blob via storage, inserts PENDING row and deletes the blob', async () => {
@@ -186,12 +220,28 @@ describe('POST /api/uploads/blob-token', () => {
   beforeEach(() => {
     mockRequireApiSession.mockReset();
     mockHandleUpload.mockReset();
+    process.env.UPLOAD_TRANSPORT = 'blob';
+  });
+  afterEach(() => {
+    delete process.env.UPLOAD_TRANSPORT;
   });
 
-  function tokenReq() {
+  function tokenReq(pathname = 'uploads/u1/a.pdf') {
     return new NextRequest('http://localhost:3000/api/uploads/blob-token', {
       method: 'POST',
-      body: JSON.stringify({ type: 'blob.generate-client-token', payload: { pathname: 'a.pdf' } }),
+      body: JSON.stringify({ type: 'blob.generate-client-token', payload: { pathname } }),
+    });
+  }
+
+  function echoHandleUpload() {
+    mockHandleUpload.mockImplementation(async (opts: {
+      body: { payload: { pathname: string } };
+      onBeforeGenerateToken: (p: string, c: string | null, m: boolean) => Promise<unknown>;
+      onUploadCompleted?: unknown;
+    }) => {
+      expect(opts.onUploadCompleted).toBeUndefined();
+      const cfg = await opts.onBeforeGenerateToken(opts.body.payload.pathname, null, false);
+      return { type: 'blob.generate-client-token', clientToken: JSON.stringify(cfg) };
     });
   }
 
@@ -214,18 +264,34 @@ describe('POST /api/uploads/blob-token', () => {
   });
 
   it('issues a token restricted to PDF/JPEG with the settings size cap and random suffix', async () => {
-    mockRequireApiSession.mockResolvedValue({ user: { ...STAF, id: 'u' } });
-    mockHandleUpload.mockImplementation(async (opts: {
-      onBeforeGenerateToken: (p: string, c: string | null, m: boolean) => Promise<unknown>;
-    }) => {
-      const cfg = await opts.onBeforeGenerateToken('a.pdf', null, false);
-      return { type: 'blob.generate-client-token', clientToken: JSON.stringify(cfg) };
-    });
+    mockRequireApiSession.mockResolvedValue({ user: { ...STAF, id: 'u1' } });
+    echoHandleUpload();
     const res = await tokenPost(tokenReq());
     expect(res.status).toBe(200);
     const cfg = JSON.parse((await res.json()).clientToken);
     expect(cfg.allowedContentTypes).toEqual(['application/pdf', 'image/jpeg']);
     expect(cfg.maximumSizeInBytes).toBe(25 * 1024 * 1024);
     expect(cfg.addRandomSuffix).toBe(true);
+  });
+
+  it("rejects pathnames outside the caller's uploads/<userId>/ prefix", async () => {
+    mockRequireApiSession.mockResolvedValue({ user: { ...STAF, id: 'u1' } });
+    echoHandleUpload();
+    for (const p of ['uploads/u2/a.pdf', 'other/u1/a.pdf', 'uploads/u1/', 'uploads/u1/../u2/a.pdf']) {
+      const res = await tokenPost(tokenReq(p));
+      expect(res.status).toBe(400);
+    }
+  });
+
+  it('only serves token generation, and only in blob transport', async () => {
+    mockRequireApiSession.mockResolvedValue({ user: { ...STAF, id: 'u1' } });
+    const completed = new NextRequest('http://localhost:3000/api/uploads/blob-token', {
+      method: 'POST',
+      body: JSON.stringify({ type: 'blob.upload-completed', payload: {} }),
+    });
+    expect((await tokenPost(completed)).status).toBe(400);
+    process.env.UPLOAD_TRANSPORT = 'multipart';
+    expect((await tokenPost(tokenReq())).status).toBe(400);
+    expect(mockHandleUpload).not.toHaveBeenCalled();
   });
 });

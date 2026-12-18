@@ -1,5 +1,6 @@
 import { connection } from 'next/server';
 import { cronUnauthorized, isAuthorizedCronRequest } from '@/lib/cron/auth';
+import { sweepTransitBlobs } from '@/lib/upload/sweep-transit-blobs';
 import { cleanupOrphanedUploads } from '@/lib/upload/cleanup-orphans';
 
 export const maxDuration = 300;
@@ -11,7 +12,8 @@ export async function GET(request: Request): Promise<Response> {
   }
   try {
     const { deletedCount } = await cleanupOrphanedUploads(24);
-    return Response.json({ deletedCount });
+    const { blobsSwept } = await sweepTransitBlobs();
+    return Response.json({ deletedCount, blobsSwept });
   } catch (error) {
     console.error(
       '[cron/cleanup-orphans] failed',

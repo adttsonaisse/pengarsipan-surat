@@ -70,7 +70,10 @@ export function isPdfCompressionEnabled(): boolean {
   const setting = process.env.PDF_COMPRESSION?.trim().toLowerCase();
   if (setting === 'off') return false;
   if (setting === 'ghostscript') return true;
-  return existsSync(process.env.GS_BINARY_PATH?.trim() || DEFAULT_GS_BINARY_PATH);
+  return existsSync(
+    /*turbopackIgnore: true*/ process.env.GS_BINARY_PATH?.trim() ||
+      DEFAULT_GS_BINARY_PATH
+  );
 }
 
 /**
