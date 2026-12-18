@@ -218,8 +218,11 @@ describe('validateDispositionInput', () => {
     });
 
     const deduped = validateDispositionInput({
-      letterId: LETTER_ID,
-      recipientDepartmentIds: [DEPT_KEPEGAWAIAN_ID, DEPT_KEPEGAWAIAN_ID],
+      letterId: LETTER_ID.toUpperCase(),
+      recipientDepartmentIds: [
+        DEPT_KEPEGAWAIAN_ID.toUpperCase(),
+        DEPT_KEPEGAWAIAN_ID,
+      ],
       instruction: 'Pelajari',
       dueDate: '',
       todayIso: '2026-12-17',
@@ -624,6 +627,130 @@ describe('Dispositions & Notifications Routes + Services', () => {
       expect(res.status).toBe(400);
       expect(txInsert).not.toHaveBeenCalled();
       expect(mockRecordAuditLog).not.toHaveBeenCalled();
+    });
+
+    it('normalizes uppercase and mixed-case duplicate UUIDs to lowercase and succeeds in createDisposition', async () => {
+      mockRequireApiSession.mockResolvedValueOnce({ user: PIMPINAN_USER });
+
+      const now = new Date('2026-12-18T02:30:00.000Z');
+      vi.useFakeTimers();
+      vi.setSystemTime(now);
+
+      try {
+        const txSelect = vi
+          .fn()
+          // 1: letter lookup (DB returns canonical lowercase UUID)
+          .mockReturnValueOnce({
+            from: vi.fn().mockReturnValue({
+              where: vi.fn().mockReturnValue({
+                limit: vi.fn().mockResolvedValue([
+                  {
+                    id: LETTER_ID,
+                    letterType: 'MASUK',
+                    letterNumber: '112/SM/XII/2026',
+                    title: 'Undangan Rapat Koordinasi',
+                  },
+                ]),
+              }),
+            }),
+          })
+          // 2: explicit departments lookup (DB returns canonical lowercase UUID)
+          .mockReturnValueOnce({
+            from: vi.fn().mockReturnValue({
+              where: vi.fn().mockResolvedValue([
+                {
+                  id: DEPT_KEPEGAWAIAN_ID,
+                  name: 'Bagian Kepegawaian',
+                  picName: 'Siti Rahma',
+                },
+              ]),
+            }),
+          })
+          // 3: active users in target department
+          .mockReturnValueOnce({
+            from: vi.fn().mockReturnValue({
+              where: vi.fn().mockResolvedValue([
+                {
+                  id: BAGIAN_USER.id,
+                  departmentId: DEPT_KEPEGAWAIAN_ID,
+                },
+              ]),
+            }),
+          });
+
+        const txInsert = vi
+          .fn()
+          .mockReturnValueOnce({
+            values: vi.fn().mockReturnValue({
+              returning: vi.fn().mockResolvedValue([
+                {
+                  id: DISPOSITION_ID,
+                  letterId: LETTER_ID,
+                  senderUserId: PIMPINAN_USER.id,
+                  instruction: 'Tindak lanjuti',
+                  dueDate: null,
+                  createdAt: now,
+                },
+              ]),
+            }),
+          })
+          .mockReturnValueOnce({
+            values: vi.fn().mockReturnValue({
+              returning: vi.fn().mockResolvedValue([
+                {
+                  id: RECIPIENT_ID,
+                  dispositionId: DISPOSITION_ID,
+                  departmentId: DEPT_KEPEGAWAIAN_ID,
+                  status: 'BELUM_DIBACA',
+                  followUpNote: null,
+                  version: 1,
+                  readAt: null,
+                  completedAt: null,
+                  updatedBy: null,
+                  updatedAt: now,
+                },
+              ]),
+            }),
+          })
+          .mockReturnValueOnce({
+            values: vi.fn().mockResolvedValue(undefined),
+          });
+
+        const tx = { select: txSelect, insert: txInsert, update: vi.fn() };
+        mockDbTransaction.mockImplementationOnce(async (cb) => cb(tx));
+
+        const mixedCaseDeptId =
+          DEPT_KEPEGAWAIAN_ID.slice(0, 12).toUpperCase() +
+          DEPT_KEPEGAWAIAN_ID.slice(12);
+
+        const res = await createDispositionPost(
+          makeJsonRequest('http://localhost:3000/api/dispositions', 'POST', {
+            letterId: LETTER_ID.toUpperCase(),
+            recipientDepartmentIds: [
+              DEPT_KEPEGAWAIAN_ID.toUpperCase(),
+              mixedCaseDeptId,
+            ],
+            instruction: 'Tindak lanjuti',
+          })
+        );
+
+        expect(res.status).toBe(201);
+        const body = await res.json();
+        expect(body.disposition.letterId).toBe(LETTER_ID);
+        expect(body.recipients).toEqual([
+          {
+            id: RECIPIENT_ID,
+            dispositionId: DISPOSITION_ID,
+            departmentId: DEPT_KEPEGAWAIAN_ID,
+            departmentName: 'Bagian Kepegawaian',
+            departmentPicName: 'Siti Rahma',
+            status: 'BELUM_DIBACA',
+            version: 1,
+          },
+        ]);
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 

@@ -36,7 +36,8 @@ function buildCreateDispositionSchema(resolveTodayIso: () => string) {
       letterId: z
         .string('ID surat wajib diisi')
         .trim()
-        .refine(isValidUuid, 'ID surat tidak valid'),
+        .refine(isValidUuid, 'ID surat tidak valid')
+        .transform((value) => value.toLowerCase()),
       recipientDepartmentIds: z
         .array(
           z.string('ID bagian penerima tidak valid').trim(),
@@ -64,7 +65,7 @@ function buildCreateDispositionSchema(resolveTodayIso: () => string) {
           if (items.length === 1 && items[0] === 'ALL') {
             return ['ALL'];
           }
-          return Array.from(new Set(items));
+          return Array.from(new Set(items.map((item) => item.toLowerCase())));
         }),
       instruction: z
         .string('Instruksi disposisi wajib diisi')

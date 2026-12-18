@@ -408,7 +408,9 @@ export async function createDisposition(
         );
       }
     } else {
-      const uniqueIds = Array.from(new Set(data.recipientDepartmentIds));
+      const uniqueIds = Array.from(
+        new Set(data.recipientDepartmentIds.map((id) => id.toLowerCase()))
+      );
       const foundDepts = await tx
         .select({
           id: departments.id,
@@ -424,8 +426,18 @@ export async function createDisposition(
         );
       }
 
-      const deptById = new Map(foundDepts.map((dept) => [dept.id, dept]));
-      targetDepts = uniqueIds.map((id) => deptById.get(id)!);
+      const deptById = new Map(
+        foundDepts.map((dept) => [dept.id.toLowerCase(), dept])
+      );
+      targetDepts = uniqueIds.map((id) => {
+        const dept = deptById.get(id);
+        if (!dept) {
+          throw new DispositionValidationError(
+            'Sebagian bagian penerima tidak ditemukan'
+          );
+        }
+        return dept;
+      });
     }
 
     const [createdDisposition] = await tx
