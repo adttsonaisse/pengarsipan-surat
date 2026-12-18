@@ -38,6 +38,7 @@ yarn-error.log*
 # local scratch, storage & superpowers SDD workspace
 /.superpowers/
 /.local-storage/
+/.data/
 /.worktrees/
 
 # vercel
