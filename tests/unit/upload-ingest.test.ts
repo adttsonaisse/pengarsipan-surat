@@ -1,0 +1,231 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { NextRequest } from 'next/server';
+import { eq } from 'drizzle-orm';
+import { fileAssets, users } from '@/db/schema';
+import type { SessionUser } from '@/lib/auth/session';
+
+const mockDel = vi.fn(async () => {});
+const mockRequireApiSession = vi.fn();
+const mockGetStorageProvider = vi.fn();
+const mockHandleUpload = vi.fn();
+
+vi.mock('@vercel/blob', () => ({ del: (...a: unknown[]) => mockDel(...(a as [])) }));
+vi.mock('@vercel/blob/client', () => ({
+  handleUpload: (...a: unknown[]) => mockHandleUpload(...a),
+}));
+vi.mock('@/lib/auth/rbac', () => ({
+  requireApiSession: (...a: unknown[]) => mockRequireApiSession(...a),
+}));
+vi.mock('@/lib/storage', async () => {
+  const actual = await vi.importActual<typeof import('@/lib/storage')>('@/lib/storage');
+  return { ...actual, getStorageProvider: (...a: unknown[]) => mockGetStorageProvider(...a) };
+});
+vi.mock('@/db', async () => {
+  const { createTestDb } = await import('../support/test-db');
+  const ctx = await createTestDb();
+  return { db: ctx.db };
+});
+
+import { db } from '@/db';
+import { POST as uploadPost } from '@/app/api/uploads/route';
+import { POST as tokenPost } from '@/app/api/uploads/blob-token/route';
+import { isAllowedBlobUrl } from '@/lib/upload/ingest';
+
+const PDF = Buffer.from('%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF');
+const BLOB_URL = 'https://abc123.public.blob.vercel-storage.com/scan-Xy12.pdf';
+
+const STAF: SessionUser = {
+  id: '',
+  fullName: 'Rina',
+  email: 'rina@example.test',
+  jobTitle: 'Staf',
+  role: 'STAF_TU',
+  departmentId: null,
+};
+
+function jsonReq(body: unknown) {
+  return new NextRequest('http://localhost:3000/api/uploads', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+function fakeStorage(over: Record<string, unknown> = {}) {
+  const upload = vi.fn(async (...args: [{ buffer: Buffer }]) => (void args, { storageKey: 'k1', storagePath: '2026/12/scan.pdf' }));
+  const storage = { driver: 'LOCAL', upload, delete: vi.fn(async () => {}), ...over };
+  mockGetStorageProvider.mockReturnValue(storage);
+  return storage;
+}
+
+function stubFetch(bytes: Buffer, init: ResponseInit = {}) {
+  const fn = vi.fn(
+    async () =>
+      new Response(new Uint8Array(bytes), {
+        status: 200,
+        headers: { 'content-type': 'application/pdf' },
+        ...init,
+      })
+  );
+  vi.stubGlobal('fetch', fn);
+  return fn;
+}
+
+describe('blob ingest via POST /api/uploads', () => {
+  beforeEach(async () => {
+    mockDel.mockClear();
+    mockRequireApiSession.mockReset();
+    mockGetStorageProvider.mockReset();
+    mockHandleUpload.mockReset();
+    process.env.UPLOAD_TRANSPORT = 'blob';
+    process.env.PDF_COMPRESSION = 'off';
+    const [u] = await db
+      .insert(users)
+      .values({
+        fullName: 'Rina',
+        email: `r${Math.random()}@example.test`,
+        passwordHash: 'x',
+        jobTitle: 'Staf',
+        role: 'STAF_TU',
+      })
+      .returning();
+    mockRequireApiSession.mockResolvedValue({ user: { ...STAF, id: u!.id } });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    delete process.env.UPLOAD_TRANSPORT;
+    delete process.env.PDF_COMPRESSION;
+  });
+
+  it('rejects a non-blob host with 400 and never fetches', async () => {
+    const fetchFn = stubFetch(PDF);
+    const res = await uploadPost(
+      jsonReq({ blobUrl: 'https://evil.example.com/x.pdf', originalFilename: 'x.pdf' })
+    );
+    expect(res.status).toBe(400);
+    expect((await res.json()).error).toBe('URL unggahan tidak valid');
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(mockDel).not.toHaveBeenCalled();
+  });
+
+  it('SSRF guard: exact suffix on parsed hostname, https only', () => {
+    expect(isAllowedBlobUrl(BLOB_URL)).toBe(true);
+    expect(isAllowedBlobUrl('http://a.public.blob.vercel-storage.com/x.pdf')).toBe(false);
+    expect(isAllowedBlobUrl('https://evil.com/.public.blob.vercel-storage.com/x')).toBe(false);
+    expect(isAllowedBlobUrl('https://a.public.blob.vercel-storage.com.evil.com/x')).toBe(false);
+    expect(isAllowedBlobUrl('https://user@evil.com#.public.blob.vercel-storage.com')).toBe(false);
+    expect(isAllowedBlobUrl('https://public.blob.vercel-storage.com/x')).toBe(false);
+    expect(isAllowedBlobUrl('not a url')).toBe(false);
+  });
+
+  it('stores a valid blob via storage, inserts PENDING row and deletes the blob', async () => {
+    const storage = fakeStorage();
+    stubFetch(PDF);
+    const res = await uploadPost(jsonReq({ blobUrl: BLOB_URL, originalFilename: 'scan.pdf' }));
+    expect(res.status).toBe(201);
+    const body = await res.json();
+    expect(body.fileAsset.isCompressed).toBe(false);
+    expect(storage.upload).toHaveBeenCalledTimes(1);
+    expect(mockDel).toHaveBeenCalledTimes(1);
+    expect(mockDel).toHaveBeenCalledWith(BLOB_URL);
+    const [row] = await db.select().from(fileAssets).where(eq(fileAssets.id, body.fileAsset.id));
+    expect(row?.status).toBe('PENDING');
+  });
+
+  it('deletes the blob even when storage upload throws', async () => {
+    fakeStorage({
+      upload: vi.fn(async () => {
+        throw new Error('boom');
+      }),
+    });
+    stubFetch(PDF);
+    const res = await uploadPost(jsonReq({ blobUrl: BLOB_URL, originalFilename: 'scan.pdf' }));
+    expect(res.status).toBe(500);
+    expect(mockDel).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects spoofed .pdf bytes with the format error and still deletes the blob', async () => {
+    fakeStorage();
+    stubFetch(Buffer.from('MZ not a pdf at all'));
+    const res = await uploadPost(jsonReq({ blobUrl: BLOB_URL, originalFilename: 'fake.pdf' }));
+    expect(res.status).toBe(400);
+    expect((await res.json()).error).toBe('Format tidak didukung, hanya PDF atau JPG');
+    expect(mockDel).toHaveBeenCalledTimes(1);
+  });
+
+  it('PDF_COMPRESSION=off stores the exact input bytes uncompressed', async () => {
+    const storage = fakeStorage();
+    stubFetch(PDF);
+    await uploadPost(jsonReq({ blobUrl: BLOB_URL, originalFilename: 'scan.pdf' }));
+    const arg = storage.upload.mock.calls[0]![0];
+    expect(Buffer.compare(arg.buffer, PDF)).toBe(0);
+  });
+
+  it('caps the fetched size, returns the size-limit error and deletes the blob', async () => {
+    fakeStorage();
+    const big = Buffer.concat([PDF, Buffer.alloc(26 * 1024 * 1024)]);
+    stubFetch(big);
+    const res = await uploadPost(jsonReq({ blobUrl: BLOB_URL, originalFilename: 'big.pdf' }));
+    expect(res.status).toBe(413);
+    expect((await res.json()).error).toBe('Ukuran terlalu besar, maks. 25 MB');
+    expect(mockDel).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects the JSON blob path with 400 when transport is not blob', async () => {
+    process.env.UPLOAD_TRANSPORT = 'multipart';
+    const fetchFn = stubFetch(PDF);
+    const res = await uploadPost(jsonReq({ blobUrl: BLOB_URL, originalFilename: 'scan.pdf' }));
+    expect(res.status).toBe(400);
+    expect(fetchFn).not.toHaveBeenCalled();
+    expect(mockDel).not.toHaveBeenCalled();
+  });
+});
+
+describe('POST /api/uploads/blob-token', () => {
+  beforeEach(() => {
+    mockRequireApiSession.mockReset();
+    mockHandleUpload.mockReset();
+  });
+
+  function tokenReq() {
+    return new NextRequest('http://localhost:3000/api/uploads/blob-token', {
+      method: 'POST',
+      body: JSON.stringify({ type: 'blob.generate-client-token', payload: { pathname: 'a.pdf' } }),
+    });
+  }
+
+  it('returns 401 without a session', async () => {
+    mockRequireApiSession.mockResolvedValue({
+      response: new Response(JSON.stringify({ error: 'x' }), { status: 401 }),
+    });
+    const res = await tokenPost(tokenReq());
+    expect(res.status).toBe(401);
+    expect(mockHandleUpload).not.toHaveBeenCalled();
+  });
+
+  it('returns 403 for BAGIAN', async () => {
+    mockRequireApiSession.mockResolvedValue({
+      response: new Response(JSON.stringify({ error: 'x' }), { status: 403 }),
+    });
+    const res = await tokenPost(tokenReq());
+    expect(res.status).toBe(403);
+    expect(mockRequireApiSession).toHaveBeenCalledWith(['ADMIN', 'STAF_TU']);
+  });
+
+  it('issues a token restricted to PDF/JPEG with the settings size cap and random suffix', async () => {
+    mockRequireApiSession.mockResolvedValue({ user: { ...STAF, id: 'u' } });
+    mockHandleUpload.mockImplementation(async (opts: {
+      onBeforeGenerateToken: (p: string, c: string | null, m: boolean) => Promise<unknown>;
+    }) => {
+      const cfg = await opts.onBeforeGenerateToken('a.pdf', null, false);
+      return { type: 'blob.generate-client-token', clientToken: JSON.stringify(cfg) };
+    });
+    const res = await tokenPost(tokenReq());
+    expect(res.status).toBe(200);
+    const cfg = JSON.parse((await res.json()).clientToken);
+    expect(cfg.allowedContentTypes).toEqual(['application/pdf', 'image/jpeg']);
+    expect(cfg.maximumSizeInBytes).toBe(25 * 1024 * 1024);
+    expect(cfg.addRandomSuffix).toBe(true);
+  });
+});

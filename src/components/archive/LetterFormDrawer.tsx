@@ -1,5 +1,6 @@
 'use client';
 
+import { PDF_COMPRESSION_NOTE } from '@/components/upload/upload-config';
 import {
   useEffect,
   useMemo,
@@ -964,7 +965,7 @@ function LetterFormDrawerBody({
                       </span>
                     </p>
                     <p className="mt-1 text-[11px] text-[#64748b]">
-                      PDF atau JPG · PDF dikompres otomatis
+                      PDF atau JPG · {PDF_COMPRESSION_NOTE}
                     </p>
                   </div>
                 )}

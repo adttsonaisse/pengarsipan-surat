@@ -86,6 +86,7 @@ describe('Upload & File API routes', () => {
   });
 
   afterEach(() => {
+    delete process.env.PDF_COMPRESSION;
     if (originalGsBinaryPath === undefined) {
       delete process.env.GS_BINARY_PATH;
     } else {
@@ -177,6 +178,7 @@ describe('Upload & File API routes', () => {
 
     it('returns structured 500 JSON when Ghostscript binary fails to launch (ENOENT)', async () => {
       process.env.GS_BINARY_PATH = '/nonexistent/path/to/gs-missing-binary';
+      process.env.PDF_COMPRESSION = 'ghostscript';
       mockRequireApiSession.mockResolvedValueOnce({ user: STAF_TU_USER });
       mockSelectRows([{ maxUploadSizeMb: 25 }]);
 

@@ -1,0 +1,280 @@
+import { del } from '@vercel/blob';
+import { eq } from 'drizzle-orm';
+import { db } from '@/db';
+import { fileAssets, systemSettings } from '@/db/schema';
+import {
+  getStorageProvider,
+  StorageDisconnectedError,
+  type StorageProvider,
+  type StorageUploadResult,
+} from '@/lib/storage';
+import {
+  compressPdfBuffer,
+  isPdfCompressionEnabled,
+  PdfCompressionError,
+} from '@/lib/upload/compress-pdf';
+import { validateUploadedFile } from '@/lib/upload/validate';
+
+const DEFAULT_SETTINGS_ID = 'default';
+const DEFAULT_MAX_UPLOAD_SIZE_MB = 25;
+const BYTES_PER_MB = 1024 * 1024;
+const FETCH_SIZE_MARGIN_BYTES = 1024;
+const BLOB_HOST_SUFFIX = '.public.blob.vercel-storage.com';
+
+export type UploadFileAsset = {
+  id: string;
+  originalFilename: string;
+  mimeType: string;
+  originalSizeBytes: number;
+  storedSizeBytes: number;
+  isCompressed: boolean;
+  storagePath: string;
+};
+
+export type IngestResult =
+  | { ok: true; fileAsset: UploadFileAsset }
+  | { ok: false; status: number; error: string; code: string };
+
+export type IngestUploadInput = {
+  buffer: Buffer;
+  originalFilename: string;
+  declaredMime: string;
+  actorUserId: string;
+  /** Resolved max size; fetched from settings when omitted. */
+  maxUploadSizeMb?: number;
+};
+
+function fail(status: number, error: string, code: string): IngestResult {
+  return { ok: false, status, error, code };
+}
+
+function getCurrentMonthSubfolder(): string {
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, '0');
+  return `${year}/${month}`;
+}
+
+/**
+ * Reads the configured max upload size (MB), falling back to the PRD default.
+ */
+export async function getMaxUploadSizeMb(): Promise<number> {
+  const [settings] = await db
+    .select({ maxUploadSizeMb: systemSettings.maxUploadSizeMb })
+    .from(systemSettings)
+    .where(eq(systemSettings.id, DEFAULT_SETTINGS_ID))
+    .limit(1);
+
+  return settings?.maxUploadSizeMb && settings.maxUploadSizeMb > 0
+    ? settings.maxUploadSizeMb
+    : DEFAULT_MAX_UPLOAD_SIZE_MB;
+}
+
+/**
+ * SSRF guard: only https URLs on a Vercel Blob public host (parsed hostname suffix match).
+ */
+export function isAllowedBlobUrl(raw: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return false;
+  }
+  return (
+    url.protocol === 'https:' &&
+    url.hostname.length > BLOB_HOST_SUFFIX.length &&
+    url.hostname.endsWith(BLOB_HOST_SUFFIX)
+  );
+}
+
+/**
+ * Shared upload pipeline: validate → optional compress → store → insert PENDING file_assets row.
+ * No storage I/O happens inside a DB transaction.
+ */
+export async function ingestUpload(input: IngestUploadInput): Promise<IngestResult> {
+  const maxUploadSizeMb = input.maxUploadSizeMb ?? (await getMaxUploadSizeMb());
+  const inputBuffer = input.buffer;
+  const cleanFilename = input.originalFilename;
+
+  const validation = validateUploadedFile({
+    buffer: inputBuffer,
+    filename: cleanFilename,
+    mimeType: input.declaredMime,
+    maxUploadSizeMb,
+  });
+
+  if (!validation.ok) {
+    return fail(
+      validation.code === 'FILE_TOO_LARGE' ? 413 : 400,
+      validation.message,
+      validation.code
+    );
+  }
+
+  let finalBuffer: Buffer = inputBuffer;
+  let originalSizeBytes = inputBuffer.length;
+  let storedSizeBytes = inputBuffer.length;
+  let isCompressed = false;
+
+  if (validation.detectedMime === 'application/pdf' && isPdfCompressionEnabled()) {
+    try {
+      const compressed = await compressPdfBuffer(inputBuffer);
+      finalBuffer = compressed.buffer;
+      originalSizeBytes = compressed.originalSizeBytes;
+      storedSizeBytes = compressed.storedSizeBytes;
+      isCompressed = compressed.isCompressed;
+    } catch (error) {
+      if (error instanceof PdfCompressionError) {
+        return fail(422, error.message, error.code);
+      }
+      return fail(
+        500,
+        'Gagal memproses kompresi file PDF',
+        'COMPRESSION_SERVICE_ERROR'
+      );
+    }
+  }
+
+  let storage: StorageProvider;
+  let uploaded: StorageUploadResult;
+  try {
+    storage = getStorageProvider();
+    uploaded = await storage.upload({
+      buffer: finalBuffer,
+      filename: cleanFilename,
+      mimeType: validation.detectedMime,
+      subfolder: getCurrentMonthSubfolder(),
+    });
+  } catch (error) {
+    if (error instanceof StorageDisconnectedError) {
+      return fail(503, 'Koneksi Google Drive terputus', 'STORAGE_DISCONNECTED');
+    }
+    return fail(500, 'Gagal mengunggah file ke penyimpanan', 'STORAGE_ERROR');
+  }
+
+  try {
+    const [fileAsset] = await db
+      .insert(fileAssets)
+      .values({
+        originalFilename: cleanFilename,
+        mimeType: validation.detectedMime,
+        originalSizeBytes,
+        storedSizeBytes,
+        isCompressed,
+        storageDriver: storage.driver,
+        storageKey: uploaded.storageKey,
+        storagePath: uploaded.storagePath,
+        status: 'PENDING',
+        uploadedBy: input.actorUserId,
+      })
+      .returning({
+        id: fileAssets.id,
+        originalFilename: fileAssets.originalFilename,
+        mimeType: fileAssets.mimeType,
+        originalSizeBytes: fileAssets.originalSizeBytes,
+        storedSizeBytes: fileAssets.storedSizeBytes,
+        isCompressed: fileAssets.isCompressed,
+        storagePath: fileAssets.storagePath,
+      });
+
+    if (!fileAsset) {
+      throw new Error('Insert file_assets did not return a row');
+    }
+    return { ok: true, fileAsset };
+  } catch {
+    try {
+      await storage.delete(uploaded.storageKey);
+    } catch {
+      // Best-effort orphan cleanup when DB insert fails.
+    }
+    return fail(500, 'Gagal menyimpan metadata file', 'DATABASE_ERROR');
+  }
+}
+
+class BlobTooLargeError extends Error {}
+
+/**
+ * Reads a response body, aborting as soon as it exceeds maxBytes.
+ */
+async function readCapped(response: Response, maxBytes: number): Promise<Buffer> {
+  const declared = Number(response.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel().catch(() => {});
+    throw new BlobTooLargeError();
+  }
+  if (!response.body) {
+    return Buffer.alloc(0);
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new BlobTooLargeError();
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks);
+}
+
+/**
+ * Server-side ingest of a file the browser uploaded to Vercel Blob.
+ *
+ * Vercel Blob only offers `public` access for this flow: the URL has a random suffix and the
+ * blob is deleted right after ingest (in `finally`), so the exposure window is brief but real.
+ */
+export async function ingestBlobUpload(input: {
+  blobUrl: string;
+  originalFilename: string;
+  actorUserId: string;
+}): Promise<IngestResult> {
+  if (!isAllowedBlobUrl(input.blobUrl)) {
+    return fail(400, 'URL unggahan tidak valid', 'INVALID_BLOB_URL');
+  }
+
+  try {
+    const maxUploadSizeMb = await getMaxUploadSizeMb();
+    const maxBytes = maxUploadSizeMb * BYTES_PER_MB;
+
+    let buffer: Buffer;
+    let declaredMime: string;
+    try {
+      const response = await fetch(input.blobUrl, { redirect: 'error' });
+      if (!response.ok) {
+        return fail(400, 'File unggahan tidak ditemukan', 'BLOB_NOT_FOUND');
+      }
+      declaredMime = response.headers.get('content-type') ?? '';
+      buffer = await readCapped(response, maxBytes + FETCH_SIZE_MARGIN_BYTES);
+    } catch (error) {
+      if (error instanceof BlobTooLargeError) {
+        return fail(
+          413,
+          `Ukuran terlalu besar, maks. ${maxUploadSizeMb} MB`,
+          'FILE_TOO_LARGE'
+        );
+      }
+      return fail(502, 'Gagal membaca file unggahan', 'BLOB_FETCH_ERROR');
+    }
+
+    return await ingestUpload({
+      buffer,
+      originalFilename: input.originalFilename,
+      declaredMime,
+      actorUserId: input.actorUserId,
+      maxUploadSizeMb,
+    });
+  } finally {
+    try {
+      await del(input.blobUrl);
+    } catch (error) {
+      console.error(
+        '[uploads] failed to delete transit blob',
+        error instanceof Error ? error.message : 'unknown error'
+      );
+    }
+  }
+}
