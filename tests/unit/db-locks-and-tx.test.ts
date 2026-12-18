@@ -72,6 +72,40 @@ describe('withImmediateTx', () => {
   });
 });
 
+describe('immediate lock semantics (pins the @libsql/client default)', () => {
+  it('a read-only withImmediateTx blocks a write from another client with SQLITE_BUSY', async () => {
+    // separate client with a short busy timeout so the blocked writer fails quickly
+    const { createClient } = await import('@libsql/client');
+    const fastClient = createClient({ url: ctx.url, timeout: 50 });
+    const { drizzle } = await import('drizzle-orm/libsql');
+    const writer = drizzle(fastClient);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let entered!: () => void;
+    const inside = new Promise<void>((r) => (entered = r));
+    const holder = withImmediateTx(ctx.db, async (tx) => {
+      await tx.select().from(jobLocks); // read only
+      entered();
+      await gate;
+    });
+    await inside;
+    try {
+      await expect(
+        writer.insert(jobLocks).values({
+          name: 'blocked',
+          token: 't',
+          acquiredAt: new Date(),
+          expiresAt: new Date(),
+        })
+      ).rejects.toMatchObject({ cause: { code: 'SQLITE_BUSY' } });
+    } finally {
+      release();
+      await holder;
+      fastClient.close();
+    }
+  });
+});
+
 describe('attach vs orphan cleanup (Review Focus #4)', () => {
   it('ends either ATTACHED with file kept, or deleted with file deleted', async () => {
     const [user] = await ctx.db

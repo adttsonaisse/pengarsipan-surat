@@ -613,6 +613,9 @@ export async function createUser(
   const targetDepartmentId =
     data.role === 'BAGIAN' ? (data.departmentId ?? null) : null;
 
+  // Hash before opening the write transaction (bcrypt is CPU-heavy).
+  const passwordHash = await bcrypt.hash(data.password, BCRYPT_COST);
+
   try {
     return await withImmediateTx(db, async (tx) => {
       await assertUniqueUserEmail(tx, data.email);
@@ -621,8 +624,6 @@ export async function createUser(
         data.role,
         targetDepartmentId
       );
-
-      const passwordHash = await bcrypt.hash(data.password, BCRYPT_COST);
 
       const [created] = await tx
         .insert(users)
@@ -689,6 +690,12 @@ export async function updateUser(
   }
   const data = parsed.data;
 
+  // Hash before opening the write transaction (bcrypt is CPU-heavy).
+  const passwordHash =
+    typeof data.password === 'string'
+      ? await bcrypt.hash(data.password, BCRYPT_COST)
+      : undefined;
+
   try {
     return await withImmediateTx(db, async (tx) => {
       const [existing] = await tx
@@ -746,9 +753,6 @@ export async function updateUser(
       );
 
       const isPasswordReset = typeof data.password === 'string';
-      const passwordHash = isPasswordReset
-        ? await bcrypt.hash(data.password!, BCRYPT_COST)
-        : undefined;
 
       const [updated] = await tx
         .update(users)

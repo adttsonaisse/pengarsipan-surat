@@ -9,15 +9,19 @@ export type DbTx = Parameters<Parameters<Database['transaction']>[0]>[0];
 const queues = new WeakMap<object, Promise<unknown>>();
 
 /**
- * Runs `fn` in a SQLite `BEGIN IMMEDIATE` transaction. The write lock is taken up front, so
- * read-then-write sequences cannot interleave with other writers (replaces Postgres `FOR UPDATE`).
- * Do not nest calls: a nested call on a local file database would wait on its own parent.
+ * Runs `fn` in a write transaction. The immediate (write-locking) semantics come from
+ * @libsql/client, whose `transaction()` defaults to mode "write" (`BEGIN IMMEDIATE`); drizzle's
+ * libsql `transaction(fn, config)` ignores its config, so nothing is passed. That library default
+ * is pinned by a two-client test in tests/unit/db-locks-and-tx.test.ts. The write lock is taken up
+ * front, so read-then-write sequences cannot interleave with other writers (replaces Postgres
+ * `FOR UPDATE`). Do not nest calls (a nested call on a local file database waits on its parent)
+ * and do not perform network I/O inside `fn`.
  */
 export function withImmediateTx<T>(
   db: Database,
   fn: (tx: DbTx) => Promise<T>
 ): Promise<T> {
-  const run = () => db.transaction(fn, { behavior: 'immediate' });
+  const run = () => db.transaction(fn);
   if (db.$client?.protocol !== 'file') return run();
 
   const previous = queues.get(db.$client) ?? Promise.resolve();

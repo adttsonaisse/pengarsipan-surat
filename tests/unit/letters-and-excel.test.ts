@@ -854,7 +854,6 @@ describe('Letters & Export API Routes', () => {
 
         expect(res.status).toBe(200);
         expect(forLock).toHaveBeenCalledTimes(1);
-        expect(mockDbTransaction.mock.calls[0][1]).toEqual({ behavior: 'immediate' });
         const body = await res.json();
         expect(body.letter.recordedAt).toBe(originalRecordedAt.toISOString());
         expect(setCalls[0]).toEqual({ status: 'ATTACHED' });
