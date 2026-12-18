@@ -1,6 +1,8 @@
 import { sql, type SQL } from 'drizzle-orm';
 import { db } from '@/db';
 import { isValidUuid } from '@/lib/upload/file-route-helpers';
+import { likeInsensitive } from '@/lib/db/like';
+import { jakartaDayRangeUtc, toJakartaDateString } from '@/lib/time/jakarta';
 import { isValidIsoDate } from './letters';
 
 export const DEFAULT_SEARCH_PAGE_SIZE = 10;
@@ -95,7 +97,7 @@ function escapeLikePattern(value: string): string {
   return value.replace(/[\\%_]/g, (char) => `\\${char}`);
 }
 
-function toIsoString(value: Date | string): string {
+function toIsoString(value: Date | string | number): string {
   return value instanceof Date
     ? value.toISOString()
     : new Date(value).toISOString();
@@ -263,8 +265,8 @@ function getOuterOrderClause(sort: UnifiedSearchSort): SQL {
 }
 
 type RawSearchResultRow = {
-  total_count: number | string;
-  clamped_page: number | string;
+  total_count: number;
+  clamped_page: number;
   id: string | null;
   kind: 'MASUK' | 'KELUAR' | 'DOKUMEN' | null;
   title: string | null;
@@ -275,14 +277,14 @@ type RawSearchResultRow = {
   sender_or_recipient: string | null;
   letter_date: string | null;
   effective_date: string | null;
-  recorded_at: Date | string | null;
+  recorded_at: number | null;
   notes: string | null;
   file_asset_id: string | null;
   original_filename: string | null;
   mime_type: string | null;
-  original_size_bytes: number | string | null;
-  stored_size_bytes: number | string | null;
-  is_compressed: boolean | null;
+  original_size_bytes: number | null;
+  stored_size_bytes: number | null;
+  is_compressed: number | null;
 };
 
 /**
@@ -305,53 +307,49 @@ export async function searchArchives(
 
   const letterConditions: SQL[] = [sql`l.deleted_at IS NULL`];
   if (normalized.kind === 'MASUK' || normalized.kind === 'KELUAR') {
-    letterConditions.push(sql`l.letter_type = ${normalized.kind}::letter_type`);
+    letterConditions.push(sql`l.letter_type = ${normalized.kind}`);
   } else if (normalized.kind === 'DOKUMEN') {
-    letterConditions.push(sql`FALSE`);
+    letterConditions.push(sql`0`);
   }
   if (normalized.categoryOrTypeId) {
-    letterConditions.push(
-      sql`l.category_id = ${normalized.categoryOrTypeId}::uuid`
-    );
+    letterConditions.push(sql`l.category_id = ${normalized.categoryOrTypeId}`);
   }
   if (normalized.dateFrom) {
-    letterConditions.push(sql`l.letter_date >= ${normalized.dateFrom}::date`);
+    letterConditions.push(sql`l.letter_date >= ${normalized.dateFrom}`);
   }
   if (normalized.dateTo) {
-    letterConditions.push(sql`l.letter_date <= ${normalized.dateTo}::date`);
+    letterConditions.push(sql`l.letter_date <= ${normalized.dateTo}`);
   }
   if (pattern) {
     letterConditions.push(sql`(
-      l.title ILIKE ${pattern} ESCAPE '\\'
-      OR l.letter_number ILIKE ${pattern} ESCAPE '\\'
-      OR l.sender_or_recipient ILIKE ${pattern} ESCAPE '\\'
-      OR COALESCE(l.notes, '') ILIKE ${pattern} ESCAPE '\\'
+      ${likeInsensitive(sql`l.title`, pattern)}
+      OR ${likeInsensitive(sql`l.letter_number`, pattern)}
+      OR ${likeInsensitive(sql`l.sender_or_recipient`, pattern)}
+      OR ${likeInsensitive(sql`COALESCE(l.notes, '')`, pattern)}
     )`);
   }
 
   const docConditions: SQL[] = [sql`od.deleted_at IS NULL`];
   if (normalized.kind === 'MASUK' || normalized.kind === 'KELUAR') {
-    docConditions.push(sql`FALSE`);
+    docConditions.push(sql`0`);
   }
   if (normalized.categoryOrTypeId) {
-    docConditions.push(
-      sql`od.document_type_id = ${normalized.categoryOrTypeId}::uuid`
-    );
+    docConditions.push(sql`od.document_type_id = ${normalized.categoryOrTypeId}`);
   }
   if (normalized.dateFrom) {
     docConditions.push(
-      sql`(od.recorded_at AT TIME ZONE 'Asia/Jakarta')::date >= ${normalized.dateFrom}::date`
+      sql`od.recorded_at >= ${jakartaDayRangeUtc(normalized.dateFrom).start.getTime()}`
     );
   }
   if (normalized.dateTo) {
     docConditions.push(
-      sql`(od.recorded_at AT TIME ZONE 'Asia/Jakarta')::date <= ${normalized.dateTo}::date`
+      sql`od.recorded_at < ${jakartaDayRangeUtc(normalized.dateTo).endExclusive.getTime()}`
     );
   }
   if (pattern) {
     docConditions.push(sql`(
-      od.title ILIKE ${pattern} ESCAPE '\\'
-      OR COALESCE(od.notes, '') ILIKE ${pattern} ESCAPE '\\'
+      ${likeInsensitive(sql`od.title`, pattern)}
+      OR ${likeInsensitive(sql`COALESCE(od.notes, '')`, pattern)}
     )`);
   }
 
@@ -363,19 +361,19 @@ export async function searchArchives(
   const query = sql`
     WITH unified AS (
       SELECT
-        l.id::text AS id,
-        l.letter_type::text AS kind,
+        l.id AS id,
+        l.letter_type AS kind,
         l.title AS title,
         l.letter_number AS letter_number,
-        l.category_id::text AS category_or_type_id,
+        l.category_id AS category_or_type_id,
         lc.name AS category_or_type_name,
-        NULL::text AS badge_color,
+        NULL AS badge_color,
         l.sender_or_recipient AS sender_or_recipient,
-        to_char(l.letter_date, 'YYYY-MM-DD') AS letter_date,
-        to_char(l.letter_date, 'YYYY-MM-DD') AS effective_date,
+        l.letter_date AS letter_date,
+        l.letter_date AS effective_date,
         l.recorded_at AS recorded_at,
         l.notes AS notes,
-        fa.id::text AS file_asset_id,
+        fa.id AS file_asset_id,
         fa.original_filename AS original_filename,
         fa.mime_type AS mime_type,
         fa.original_size_bytes AS original_size_bytes,
@@ -389,19 +387,19 @@ export async function searchArchives(
       UNION ALL
 
       SELECT
-        od.id::text AS id,
-        'DOKUMEN'::text AS kind,
+        od.id AS id,
+        'DOKUMEN' AS kind,
         od.title AS title,
-        NULL::text AS letter_number,
-        od.document_type_id::text AS category_or_type_id,
+        NULL AS letter_number,
+        od.document_type_id AS category_or_type_id,
         dt.name AS category_or_type_name,
         dt.badge_color AS badge_color,
-        NULL::text AS sender_or_recipient,
-        NULL::text AS letter_date,
-        to_char((od.recorded_at AT TIME ZONE 'Asia/Jakarta')::date, 'YYYY-MM-DD') AS effective_date,
+        NULL AS sender_or_recipient,
+        NULL AS letter_date,
+        NULL AS effective_date,
         od.recorded_at AS recorded_at,
         od.notes AS notes,
-        fa.id::text AS file_asset_id,
+        fa.id AS file_asset_id,
         fa.original_filename AS original_filename,
         fa.mime_type AS mime_type,
         fa.original_size_bytes AS original_size_bytes,
@@ -413,26 +411,26 @@ export async function searchArchives(
       WHERE ${docWhereSql}
     ),
     totals AS (
-      SELECT count(*)::int AS total_count FROM unified
+      SELECT count(*) AS total_count FROM unified
     ),
     pagination AS (
       SELECT
         total_count,
-        GREATEST(
+        MAX(
           1,
-          LEAST(
-            ${normalized.page}::bigint,
-            GREATEST(1, CEIL(total_count::numeric / ${normalized.pageSize}::int)::bigint)
+          MIN(
+            CAST(${normalized.page} AS INTEGER),
+            MAX(1, (total_count + CAST(${normalized.pageSize} AS INTEGER) - 1) / CAST(${normalized.pageSize} AS INTEGER))
           )
-        )::int AS clamped_page
+        ) AS clamped_page
       FROM totals
     ),
     paged AS (
       SELECT u.*
       FROM unified u
       ORDER BY ${innerOrderSql}
-      LIMIT ${normalized.pageSize}::int
-      OFFSET ((SELECT clamped_page FROM pagination) - 1) * ${normalized.pageSize}::int
+      LIMIT CAST(${normalized.pageSize} AS INTEGER)
+      OFFSET ((SELECT clamped_page FROM pagination) - 1) * CAST(${normalized.pageSize} AS INTEGER)
     )
     SELECT
       p.total_count,
@@ -456,14 +454,11 @@ export async function searchArchives(
       paged.stored_size_bytes,
       paged.is_compressed
     FROM pagination p
-    LEFT JOIN paged ON TRUE
+    LEFT JOIN paged ON 1
     ORDER BY ${outerOrderSql}
   `;
 
-  const result = await db.execute<RawSearchResultRow>(query);
-  const rawRows = Array.isArray(result)
-    ? (result as RawSearchResultRow[])
-    : (result.rows ?? []);
+  const rawRows = await db.all<RawSearchResultRow>(query);
 
   const firstRow = rawRows[0];
   const total = Number(firstRow?.total_count ?? 0);
@@ -484,8 +479,12 @@ export async function searchArchives(
       badgeColor: row.badge_color ?? null,
       senderOrRecipient: row.sender_or_recipient ?? null,
       letterDate: row.letter_date ?? null,
-      effectiveDate: row.effective_date ?? '',
-      recordedAt: row.recorded_at ? toIsoString(row.recorded_at) : '',
+      effectiveDate:
+        row.kind === 'DOKUMEN' && row.recorded_at !== null
+          ? toJakartaDateString(new Date(Number(row.recorded_at)))
+          : (row.effective_date ?? ''),
+      recordedAt:
+        row.recorded_at !== null ? toIsoString(Number(row.recorded_at)) : '',
       notes: row.notes ?? null,
       fileAsset: {
         id: row.file_asset_id,

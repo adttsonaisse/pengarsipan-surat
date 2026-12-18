@@ -10,6 +10,7 @@ import {
   type BackupTrigger,
   type LetterType,
 } from '@/db/schema';
+import { jakartaDayRangeUtc, toJakartaDateString } from '@/lib/time/jakarta';
 import type { SessionUser } from '@/lib/auth/session';
 import {
   listRecentActionableDispositions,
@@ -142,23 +143,16 @@ export function getJakartaMonthBounds(now: Date = new Date()): {
   monthStart: Date;
   nextMonthStart: Date;
 } {
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    year: 'numeric',
-    month: '2-digit',
-    timeZone: 'Asia/Jakarta',
-  }).format(now);
-  const [yearStr, monthStr] = parts.split('-');
+  const [yearStr, monthStr] = toJakartaDateString(now).split('-');
   const year = Number(yearStr);
   const month = Number(monthStr);
-
-  const monthStart = new Date(
-    `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-01T00:00:00+07:00`
-  );
   const nextYear = month === 12 ? year + 1 : year;
   const nextMonth = month === 12 ? 1 : month + 1;
-  const nextMonthStart = new Date(
-    `${String(nextYear).padStart(4, '0')}-${String(nextMonth).padStart(2, '0')}-01T00:00:00+07:00`
-  );
+  const pad = (n: number, w: number) => String(n).padStart(w, '0');
+  const monthStart = jakartaDayRangeUtc(`${pad(year, 4)}-${pad(month, 2)}-01`).start;
+  const nextMonthStart = jakartaDayRangeUtc(
+    `${pad(nextYear, 4)}-${pad(nextMonth, 2)}-01`
+  ).start;
 
   return { monthStart, nextMonthStart };
 }
@@ -250,11 +244,11 @@ export async function getDashboardSummary(
     actionableDispositions,
   ] = await Promise.all([
     db
-      .select({ count: sql<number>`count(*)::int` })
+      .select({ count: sql<number>`CAST(count(*) AS INTEGER)` })
       .from(letters)
       .where(isNull(letters.deletedAt)),
     db
-      .select({ count: sql<number>`count(*)::int` })
+      .select({ count: sql<number>`CAST(count(*) AS INTEGER)` })
       .from(letters)
       .where(
         and(
@@ -264,7 +258,7 @@ export async function getDashboardSummary(
         )
       ),
     db
-      .select({ count: sql<number>`count(*)::int` })
+      .select({ count: sql<number>`CAST(count(*) AS INTEGER)` })
       .from(otherDocuments)
       .where(isNull(otherDocuments.deletedAt)),
     db
