@@ -233,6 +233,7 @@ export function UploadModal() {
         const response = await uploadFile(file, {
           transport: uploadTransport,
           userId,
+          maxUploadSizeMb,
           signal: controller.signal,
           onTransferProgress: (percentage) => {
             const mapped = 2 + Math.round(percentage * 0.68);
@@ -349,7 +350,13 @@ export function UploadModal() {
         pumpQueueRef.current();
       }
     },
-    [clearEntryTimers, uploadTransport, pdfCompressionEnabled, userId]
+    [
+      clearEntryTimers,
+      uploadTransport,
+      pdfCompressionEnabled,
+      userId,
+      maxUploadSizeMb,
+    ]
   );
 
   const pumpQueue = useCallback(() => {

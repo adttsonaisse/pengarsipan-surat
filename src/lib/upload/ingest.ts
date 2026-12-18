@@ -13,7 +13,11 @@ import {
   isPdfCompressionEnabled,
   PdfCompressionError,
 } from '@/lib/upload/compress-pdf';
-import { getBlobStoreId, transitPrefixFor } from '@/lib/upload/config';
+import {
+  getBlobStoreId,
+  TRANSIT_STORED_NAME_PATTERN,
+  transitPrefixFor,
+} from '@/lib/upload/config';
 import { validateUploadedFile } from '@/lib/upload/validate';
 
 const DEFAULT_SETTINGS_ID = 'default';
@@ -72,29 +76,40 @@ export async function getMaxUploadSizeMb(): Promise<number> {
 }
 
 /**
- * SSRF + ownership guard: https only, hostname exactly `<storeId>.public.blob.vercel-storage.com`
- * (this app's store, parsed hostname compared lowercase), and a pathname directly under
- * `/uploads/<actorUserId>/`.
+ * SSRF + ownership guard. Returns the parsed URL (use its normalized `href` for fetch/del) only
+ * when it is https, has no userinfo or custom port, the hostname is exactly
+ * `<storeId>.public.blob.vercel-storage.com`, and the path is `/uploads/<actorUserId>/<name>`
+ * with a single, percent-free segment matching the transit naming.
  */
+export function parseAllowedBlobUrl(
+  raw: string,
+  storeId: string,
+  actorUserId: string
+): URL | null {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'https:') return null;
+  if (url.username !== '' || url.password !== '' || url.port !== '') return null;
+  if (url.hostname.toLowerCase() !== `${storeId.toLowerCase()}${BLOB_HOST_SUFFIX}`) {
+    return null;
+  }
+  if (url.pathname.includes('%')) return null;
+  const prefix = `/${transitPrefixFor(actorUserId)}`;
+  if (!url.pathname.startsWith(prefix)) return null;
+  const name = url.pathname.slice(prefix.length);
+  return TRANSIT_STORED_NAME_PATTERN.test(name) ? url : null;
+}
+
 export function isAllowedBlobUrl(
   raw: string,
   storeId: string,
   actorUserId: string
 ): boolean {
-  let url: URL;
-  try {
-    url = new URL(raw);
-  } catch {
-    return false;
-  }
-  if (url.protocol !== 'https:') return false;
-  if (url.hostname.toLowerCase() !== `${storeId.toLowerCase()}${BLOB_HOST_SUFFIX}`) {
-    return false;
-  }
-  const prefix = `/${transitPrefixFor(actorUserId)}`;
-  if (!url.pathname.startsWith(prefix)) return false;
-  const rest = url.pathname.slice(prefix.length);
-  return rest.length > 0 && !rest.includes('/');
+  return parseAllowedBlobUrl(raw, storeId, actorUserId) !== null;
 }
 
 /**
@@ -249,7 +264,8 @@ export async function ingestBlobUpload(input: {
     console.error('[uploads] BLOB_READ_WRITE_TOKEN missing or malformed');
     return fail(500, 'Gagal memproses unggahan', 'BLOB_CONFIG_ERROR');
   }
-  if (!isAllowedBlobUrl(input.blobUrl, storeId, input.actorUserId)) {
+  const allowedUrl = parseAllowedBlobUrl(input.blobUrl, storeId, input.actorUserId);
+  if (!allowedUrl) {
     return fail(400, 'URL unggahan tidak valid', 'INVALID_BLOB_URL');
   }
 
@@ -260,7 +276,7 @@ export async function ingestBlobUpload(input: {
     let buffer: Buffer;
     let declaredMime: string;
     try {
-      const response = await fetch(input.blobUrl, { redirect: 'error' });
+      const response = await fetch(allowedUrl.href, { redirect: 'error' });
       if (!response.ok) {
         return fail(400, 'File unggahan tidak ditemukan', 'BLOB_NOT_FOUND');
       }
@@ -286,7 +302,7 @@ export async function ingestBlobUpload(input: {
     });
   } finally {
     try {
-      await del(input.blobUrl);
+      await del(allowedUrl.href);
     } catch (error) {
       console.error(
         '[uploads] failed to delete transit blob',

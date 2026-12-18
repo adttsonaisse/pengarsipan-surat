@@ -34,10 +34,11 @@ import { isAllowedBlobUrl } from '@/lib/upload/ingest';
 const PDF = Buffer.from('%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF');
 const STORE = 'abc123';
 const TOKEN = `vercel_blob_rw_${STORE}_secretsecret`;
+const NAME = '0b6f1c2e-1111-4222-8333-444455556666-Xy12AbCd.pdf';
 let BLOB_URL = '';
 let USER_ID = '';
 const blobUrlFor = (uid: string, host = `${STORE}.public.blob.vercel-storage.com`) =>
-  `https://${host}/uploads/${uid}/0b6f-Xy12.pdf`;
+  `https://${host}/uploads/${uid}/${NAME}`;
 
 const STAF: SessionUser = {
   id: '',
@@ -128,6 +129,12 @@ describe('blob ingest via POST /api/uploads', () => {
     expect(ok(blobUrlFor('other-user'))).toBe(false);
     expect(ok(`https://${STORE}.public.blob.vercel-storage.com/uploads/${USER_ID}/a/b.pdf`)).toBe(false);
     expect(ok(`https://${STORE}.public.blob.vercel-storage.com/other/${USER_ID}/x.pdf`)).toBe(false);
+    expect(ok(`https://${STORE}.public.blob.vercel-storage.com/uploads/${USER_ID}/..%2Fother%2Ff.pdf`)).toBe(false);
+    expect(ok(`https://${STORE}.public.blob.vercel-storage.com/uploads/${USER_ID}/${NAME.replace('.pdf', '%2E.pdf')}`)).toBe(false);
+    expect(ok(`https://${STORE}.public.blob.vercel-storage.com/uploads/${USER_ID}/report.pdf`)).toBe(false);
+    expect(ok(`https://${STORE}.public.blob.vercel-storage.com:444/uploads/${USER_ID}/${NAME}`)).toBe(false);
+    expect(ok(`https://user:pw@${STORE}.public.blob.vercel-storage.com/uploads/${USER_ID}/${NAME}`)).toBe(false);
+    expect(ok(`https://${STORE}.public.blob.vercel-storage.com/uploads/${USER_ID}/0b6f1c2e-1111-4222-8333-444455556666.jpg`)).toBe(true);
     expect(ok('not a url')).toBe(false);
   });
 
@@ -162,7 +169,7 @@ describe('blob ingest via POST /api/uploads', () => {
     expect(body.fileAsset.isCompressed).toBe(false);
     expect(storage.upload).toHaveBeenCalledTimes(1);
     expect(mockDel).toHaveBeenCalledTimes(1);
-    expect(mockDel).toHaveBeenCalledWith(BLOB_URL);
+    expect(mockDel).toHaveBeenCalledWith(new URL(BLOB_URL).href);
     const [row] = await db.select().from(fileAssets).where(eq(fileAssets.id, body.fileAsset.id));
     expect(row?.status).toBe('PENDING');
   });
@@ -216,6 +223,8 @@ describe('blob ingest via POST /api/uploads', () => {
   });
 });
 
+const NAME_PLAIN = '0b6f1c2e-1111-4222-8333-444455556666.pdf';
+
 describe('POST /api/uploads/blob-token', () => {
   beforeEach(() => {
     mockRequireApiSession.mockReset();
@@ -226,7 +235,7 @@ describe('POST /api/uploads/blob-token', () => {
     delete process.env.UPLOAD_TRANSPORT;
   });
 
-  function tokenReq(pathname = 'uploads/u1/a.pdf') {
+  function tokenReq(pathname = `uploads/u1/${NAME_PLAIN}`) {
     return new NextRequest('http://localhost:3000/api/uploads/blob-token', {
       method: 'POST',
       body: JSON.stringify({ type: 'blob.generate-client-token', payload: { pathname } }),
@@ -277,7 +286,14 @@ describe('POST /api/uploads/blob-token', () => {
   it("rejects pathnames outside the caller's uploads/<userId>/ prefix", async () => {
     mockRequireApiSession.mockResolvedValue({ user: { ...STAF, id: 'u1' } });
     echoHandleUpload();
-    for (const p of ['uploads/u2/a.pdf', 'other/u1/a.pdf', 'uploads/u1/', 'uploads/u1/../u2/a.pdf']) {
+    for (const p of [
+      `uploads/u2/${NAME_PLAIN}`,
+      `other/u1/${NAME_PLAIN}`,
+      'uploads/u1/',
+      'uploads/u1/a.pdf',
+      `uploads/u1/sub/${NAME_PLAIN}`,
+      `uploads/u1/../u2/${NAME_PLAIN}`,
+    ]) {
       const res = await tokenPost(tokenReq(p));
       expect(res.status).toBe(400);
     }

@@ -65,7 +65,8 @@ type FieldErrors = {
 };
 
 function preValidateFile(
-  file: File
+  file: File,
+  maxUploadSizeMb: number
 ): { ok: true; isPdf: boolean } | { ok: false; message: string } {
   const name = file.name.trim();
   const dotIdx = name.lastIndexOf('.');
@@ -81,6 +82,13 @@ function preValidateFile(
     return {
       ok: false,
       message: 'Format file tidak didukung, hanya PDF atau JPG',
+    };
+  }
+
+  if (file.size > maxUploadSizeMb * 1024 * 1024) {
+    return {
+      ok: false,
+      message: `Ukuran terlalu besar, maks. ${maxUploadSizeMb} MB`,
     };
   }
 
@@ -128,7 +136,8 @@ function OtherDocFormDrawerBody({
     });
 
   const [isUploading, setIsUploading] = useState(false);
-  const { uploadTransport, pdfCompressionEnabled, userId } = useUploadModal();
+  const { uploadTransport, pdfCompressionEnabled, userId, maxUploadSizeMb } =
+    useUploadModal();
   const [uploadProgress, setUploadProgress] = useState(0);
   const [uploadingFilename, setUploadingFilename] = useState<string | null>(
     null
@@ -223,7 +232,7 @@ function OtherDocFormDrawerBody({
       return;
     }
 
-    const validation = preValidateFile(file);
+    const validation = preValidateFile(file, maxUploadSizeMb);
     if (!validation.ok) {
       setUploadError(validation.message);
       return;
@@ -254,6 +263,7 @@ function OtherDocFormDrawerBody({
       const response = await uploadFile(file, {
         transport: uploadTransport,
         userId,
+        maxUploadSizeMb,
         signal: controller.signal,
         onTransferProgress: (percentage) => {
           const mapped = 4 + Math.round(percentage * 0.66);

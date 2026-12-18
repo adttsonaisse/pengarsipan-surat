@@ -36,3 +36,13 @@ export function getUploadClientConfig(): UploadClientConfig {
     pdfCompressionEnabled: isPdfCompressionEnabled(),
   };
 }
+
+const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+
+/** Name the client builds: `<uuid>.<pdf|jpg>` (checked when issuing the token). */
+export const TRANSIT_NAME_PATTERN = new RegExp(`^${UUID}\\.(pdf|jpg)$`);
+
+/** Name after Blob's `addRandomSuffix` (`<uuid>-<random>.<ext>`), checked at ingest. */
+export const TRANSIT_STORED_NAME_PATTERN = new RegExp(
+  `^${UUID}(?:-[A-Za-z0-9]+)?\\.(pdf|jpg)$`
+);

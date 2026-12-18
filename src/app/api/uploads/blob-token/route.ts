@@ -1,7 +1,11 @@
 import { handleUpload, type HandleUploadBody } from '@vercel/blob/client';
 import { NextResponse, type NextRequest } from 'next/server';
 import { requireApiSession } from '@/lib/auth/rbac';
-import { getUploadTransport, transitPrefixFor } from '@/lib/upload/config';
+import {
+  getUploadTransport,
+  TRANSIT_NAME_PATTERN,
+  transitPrefixFor,
+} from '@/lib/upload/config';
 import { getMaxUploadSizeMb } from '@/lib/upload/ingest';
 
 const BYTES_PER_MB = 1024 * 1024;
@@ -47,8 +51,7 @@ export async function POST(request: NextRequest): Promise<Response> {
       onBeforeGenerateToken: async (pathname) => {
         if (
           !pathname.startsWith(requiredPrefix) ||
-          pathname.length === requiredPrefix.length ||
-          pathname.includes('..')
+          !TRANSIT_NAME_PATTERN.test(pathname.slice(requiredPrefix.length))
         ) {
           throw new Error('Pathname unggahan tidak valid');
         }
