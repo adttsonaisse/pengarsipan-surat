@@ -17,6 +17,13 @@ export type StorageDownloadResult = {
   mimeType?: string;
 };
 
+export type StorageDownloadStreamResult = {
+  stream: ReadableStream<Uint8Array>;
+  /** Byte length when the provider knows it up front. */
+  size?: number;
+  mimeType?: string;
+};
+
 export type StorageQuota = {
   connected: boolean;
   accountEmail: string | null;
@@ -31,6 +38,8 @@ export interface StorageProvider {
   readonly driver: StorageDriver;
   upload(input: StorageUploadInput): Promise<StorageUploadResult>;
   download(storageKey: string): Promise<StorageDownloadResult>;
+  /** Streams the file without buffering it (preview/download of large files). */
+  downloadStream(storageKey: string): Promise<StorageDownloadStreamResult>;
   delete(storageKey: string): Promise<void>;
   getQuota(): Promise<StorageQuota>;
 }

@@ -127,22 +127,22 @@ export async function serveFileAsset(
 
   try {
     const storage = getStorageProvider(asset.storageDriver);
-    const downloaded = await storage.download(asset.storageKey);
-    const body = new Uint8Array(downloaded.buffer);
+    // Streamed: Vercel rejects non-streamed function responses over 4.5 MB.
+    const downloaded = await storage.downloadStream(asset.storageKey);
+    const headers: Record<string, string> = {
+      'Content-Type': sanitizeContentType(asset.mimeType),
+      'Content-Disposition': buildContentDisposition(
+        disposition,
+        asset.originalFilename
+      ),
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'private, no-store',
+    };
+    if (typeof downloaded.size === 'number') {
+      headers['Content-Length'] = String(downloaded.size);
+    }
 
-    return new Response(body, {
-      status: 200,
-      headers: {
-        'Content-Type': sanitizeContentType(asset.mimeType),
-        'Content-Length': String(body.byteLength),
-        'Content-Disposition': buildContentDisposition(
-          disposition,
-          asset.originalFilename
-        ),
-        'X-Content-Type-Options': 'nosniff',
-        'Cache-Control': 'private, no-store',
-      },
-    });
+    return new Response(downloaded.stream, { status: 200, headers });
   } catch (error) {
     if (error instanceof StorageDisconnectedError) {
       return NextResponse.json(

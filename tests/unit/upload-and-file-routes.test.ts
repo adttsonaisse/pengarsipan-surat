@@ -409,7 +409,7 @@ describe('Upload & File API routes', () => {
       ]);
       mockGetStorageProvider.mockReturnValueOnce({
         driver: 'GDRIVE',
-        download: vi
+        downloadStream: vi
           .fn()
           .mockRejectedValue(
             new StorageDisconnectedError('Koneksi Google Drive terputus')
@@ -440,12 +440,13 @@ describe('Upload & File API routes', () => {
         },
       ]);
 
-      const mockDownload = vi
-        .fn()
-        .mockResolvedValue({ buffer: VALID_MINIMAL_PDF, mimeType: 'application/pdf' });
+      const mockDownload = vi.fn().mockImplementation(async () => ({
+        stream: new Response(new Uint8Array(VALID_MINIMAL_PDF)).body!,
+        mimeType: 'application/pdf',
+      }));
       mockGetStorageProvider.mockReturnValueOnce({
         driver: 'GDRIVE',
-        download: mockDownload,
+        downloadStream: mockDownload,
       });
 
       const res = await previewGet(
@@ -457,6 +458,8 @@ describe('Upload & File API routes', () => {
       expect(mockGetStorageProvider).toHaveBeenCalledWith('GDRIVE');
       expect(mockDownload).toHaveBeenCalledWith('gdrive-file-123');
       expect(res.headers.get('content-type')).toBe('application/pdf');
+      // size unknown -> no Content-Length is invented
+      expect(res.headers.get('content-length')).toBeNull();
       expect(res.headers.get('x-content-type-options')).toBe('nosniff');
       expect(res.headers.get('cache-control')).toBe('private, no-store');
       expect(res.headers.get('content-disposition')).toBe(
@@ -465,6 +468,49 @@ describe('Upload & File API routes', () => {
       expect(Buffer.from(await res.arrayBuffer()).equals(VALID_MINIMAL_PDF)).toBe(
         true
       );
+    });
+
+    it('streams a real local file with Content-Length and the usual headers', async () => {
+      const { LocalStorageProvider } = await import('@/lib/storage/local-provider');
+      const { mkdtempSync, rmSync } = await import('node:fs');
+      const { tmpdir } = await import('node:os');
+      const { join } = await import('node:path');
+      const dir = mkdtempSync(join(tmpdir(), 'earsip-stream-'));
+      try {
+        const provider = new LocalStorageProvider(dir);
+        const uploaded = await provider.upload({
+          buffer: VALID_MINIMAL_PDF,
+          filename: 'surat.pdf',
+          mimeType: 'application/pdf',
+          subfolder: '2026/12',
+        });
+        mockRequireApiSession.mockResolvedValueOnce({ user: STAF_TU_USER });
+        mockSelectRows([
+          {
+            id: VALID_FILE_ID,
+            originalFilename: 'surat.pdf',
+            mimeType: 'application/pdf',
+            storageDriver: 'LOCAL',
+            storageKey: uploaded.storageKey,
+          },
+        ]);
+        mockGetStorageProvider.mockReturnValueOnce(provider);
+
+        const res = await previewGet(
+          new NextRequest(`http://localhost:3000/api/files/${VALID_FILE_ID}/preview`),
+          { params: Promise.resolve({ id: VALID_FILE_ID }) }
+        );
+
+        expect(res.status).toBe(200);
+        expect(res.body).toBeInstanceOf(ReadableStream);
+        expect(res.headers.get('content-length')).toBe(String(VALID_MINIMAL_PDF.length));
+        expect(res.headers.get('content-type')).toBe('application/pdf');
+        expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+        expect(res.headers.get('cache-control')).toBe('private, no-store');
+        expect(Buffer.from(await res.arrayBuffer()).equals(VALID_MINIMAL_PDF)).toBe(true);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
     });
 
     it('sanitizes Content-Disposition against CR/LF/quote header injection on download', async () => {
@@ -481,7 +527,10 @@ describe('Upload & File API routes', () => {
 
       mockGetStorageProvider.mockReturnValueOnce({
         driver: 'LOCAL',
-        download: vi.fn().mockResolvedValue({ buffer: VALID_MINIMAL_PDF }),
+        downloadStream: vi.fn().mockResolvedValue({
+          stream: new Response(new Uint8Array(VALID_MINIMAL_PDF)).body!,
+          size: VALID_MINIMAL_PDF.length,
+        }),
       });
 
       const res = await downloadGet(

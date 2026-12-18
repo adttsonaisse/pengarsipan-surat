@@ -504,7 +504,7 @@ describe('Backup & Restore Engine', () => {
       await seedDepartment('Keuangan');
       // A concurrent writer commits after the PRE_RESTORE snapshot was taken.
       const baseUpload = storage.upload as ReturnType<typeof vi.fn>;
-      const impl = baseUpload.getMockImplementation()!;
+      const impl = baseUpload.getMockImplementation() as (a: unknown) => Promise<unknown>;
       baseUpload.mockImplementation(async (arg: never) => {
         const result = await impl(arg);
         await seedDepartment('DitulisSetelahSnapshot');

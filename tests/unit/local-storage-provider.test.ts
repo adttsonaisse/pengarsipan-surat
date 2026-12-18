@@ -22,6 +22,24 @@ describe('LocalStorageProvider', () => {
     }
   });
 
+  it('streams a stored file with size and mime type', async () => {
+    const provider = new LocalStorageProvider(createTempDir());
+    const payload = Buffer.from('%PDF-1.4 streamed content');
+    const uploaded = await provider.upload({
+      buffer: payload,
+      filename: 'surat.pdf',
+      mimeType: 'application/pdf',
+      subfolder: '2026/12',
+    });
+
+    const result = await provider.downloadStream(uploaded.storageKey);
+    expect(result.size).toBe(payload.length);
+    expect(result.mimeType).toBe('application/pdf');
+    expect(result.stream).toBeInstanceOf(ReadableStream);
+    expect(Buffer.from(await new Response(result.stream).arrayBuffer()).equals(payload)).toBe(true);
+    await expect(provider.downloadStream('2026/12/missing.pdf')).rejects.toThrow();
+  });
+
   it('uploads, downloads, reports quota, and deletes a file cleanly', async () => {
     const dir = createTempDir();
     const provider = new LocalStorageProvider(dir);
