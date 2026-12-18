@@ -243,11 +243,13 @@ export function GoogleDriveCard({
 
   const isConnected =
     quota.storageDriver === 'LOCAL'
-      ? settings.gdriveConnected || quota.connected
+      ? settings.gdriveConnected
       : settings.gdriveConnected && !quota.unavailable && quota.connected;
 
   const hasQuotaData =
-    isConnected && !quota.unavailable && quota.totalBytes > 0;
+    (isConnected || isLocalFallbackMode) &&
+    !quota.unavailable &&
+    quota.totalBytes > 0;
 
   const clampedPercent = Math.max(0, Math.min(100, quota.percent));
   const usedGbText = formatGbUsed(quota.usedBytes);
@@ -382,7 +384,7 @@ export function GoogleDriveCard({
         </div>
       </div>
 
-      {!isConnected && (
+      {!isConnected && !isLocalFallbackMode && (
         <div
           role="alert"
           className="mt-4 flex items-start gap-2.5 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800"
@@ -409,7 +411,7 @@ export function GoogleDriveCard({
             aria-hidden="true"
           />
           <p className="leading-relaxed">
-            Mode penyimpanan lokal aktif (<span className="font-mono font-semibold">STORAGE_DRIVER=local</span>). Aplikasi berjalan tanpa akun OAuth Google Drive dan menyimpan berkas ke direktori lokal.
+            Mode penyimpanan lokal aktif (<span className="font-mono font-semibold">STORAGE_DRIVER=local</span>). Integrasi Google Drive OAuth belum terhubung, sementara unggah dan pemantauan kuota tetap berjalan menggunakan direktori lokal.
           </p>
         </div>
       )}

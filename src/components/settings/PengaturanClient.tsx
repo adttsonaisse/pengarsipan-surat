@@ -53,6 +53,16 @@ type ToastBanner = {
 
 const BACKUP_TIME_REGEX = /^([01]\d|2[0-3]):[0-5]\d$/;
 
+function getEditableSettingsKey(settings: SystemSettingsDto): string {
+  return JSON.stringify([
+    settings.maxUploadSizeMb,
+    settings.aiDatePrompt,
+    settings.autoBackupEnabled,
+    settings.backupFrequency,
+    settings.backupTime,
+  ]);
+}
+
 function buildGdriveInitialToast(
   feedback: 'connected' | 'error' | null | undefined
 ): ToastBanner | null {
@@ -83,10 +93,11 @@ export function PengaturanClient({
 }: PengaturanClientProps) {
   const router = useRouter();
 
-  const [syncedServerProps, setSyncedServerProps] = useState({
+  const [syncedServerProps, setSyncedServerProps] = useState(() => ({
     settings: initialSettings,
+    editableKey: getEditableSettingsKey(initialSettings),
     quota: initialQuota,
-  });
+  }));
 
   const [activeTab, setActiveTab] = useState<PengaturanTab>(initialTab);
   const [settings, setSettings] = useState<SystemSettingsDto>(initialSettings);
@@ -115,20 +126,26 @@ export function PengaturanClient({
     buildGdriveInitialToast(initialGdriveFeedback)
   );
 
+  const nextEditableKey = getEditableSettingsKey(initialSettings);
   if (
     syncedServerProps.settings !== initialSettings ||
     syncedServerProps.quota !== initialQuota
   ) {
     const settingsChanged = syncedServerProps.settings !== initialSettings;
+    const editableChanged = nextEditableKey !== syncedServerProps.editableKey;
     const quotaChanged = syncedServerProps.quota !== initialQuota;
 
     setSyncedServerProps({
       settings: initialSettings,
+      editableKey: nextEditableKey,
       quota: initialQuota,
     });
 
     if (settingsChanged) {
       setSettings(initialSettings);
+    }
+
+    if (editableChanged) {
       setUploadSizeText(String(initialSettings.maxUploadSizeMb));
       setAiDatePrompt(initialSettings.aiDatePrompt);
       setAutoBackupEnabled(initialSettings.autoBackupEnabled);
@@ -274,6 +291,10 @@ export function PengaturanClient({
       }
 
       const saved = payload.settings;
+      setSyncedServerProps((prev) => ({
+        ...prev,
+        editableKey: getEditableSettingsKey(saved),
+      }));
       setSettings(saved);
       setUploadSizeText(String(saved.maxUploadSizeMb));
       setAiDatePrompt(saved.aiDatePrompt);

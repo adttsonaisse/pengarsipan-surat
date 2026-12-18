@@ -86,6 +86,17 @@ function mergeUniqueJobs(
   return merged;
 }
 
+function getBackupListSignature(data: BackupJobListResult): string {
+  const latest = data.latestBackup;
+  return JSON.stringify([
+    data.total,
+    latest?.id ?? null,
+    latest?.status ?? null,
+    latest?.finishedAt ?? null,
+    latest?.startedAt ?? null,
+  ]);
+}
+
 function RestoreConfirmationModal({
   targetJob,
   onClose,
@@ -335,14 +346,22 @@ export function BackupRestoreCard({
   onNotify,
   onRestored,
 }: BackupRestoreCardProps) {
-  const [syncedInitialBackups, setSyncedInitialBackups] =
-    useState(initialBackups);
+  const [syncedServerSignature, setSyncedServerSignature] = useState(() =>
+    getBackupListSignature(initialBackups)
+  );
   const [backupData, setBackupData] =
     useState<BackupJobListResult>(initialBackups);
 
-  if (syncedInitialBackups !== initialBackups) {
-    setSyncedInitialBackups(initialBackups);
-    setBackupData(initialBackups);
+  const nextServerSignature = getBackupListSignature(initialBackups);
+  if (nextServerSignature !== syncedServerSignature) {
+    setSyncedServerSignature(nextServerSignature);
+    const currentClientSignature = getBackupListSignature(backupData);
+    const hasExpandedSameState =
+      currentClientSignature === nextServerSignature &&
+      backupData.items.length > initialBackups.items.length;
+    if (!hasExpandedSameState) {
+      setBackupData(initialBackups);
+    }
   }
 
   const [isRunningManual, setIsRunningManual] = useState(false);
@@ -364,9 +383,11 @@ export function BackupRestoreCard({
 
   const reloadBackups = useCallback(
     async (limitOverride?: number) => {
+      const expandedDelta =
+        backupData.items.length > 10 && !backupData.hasMore ? 1 : 0;
       const targetLimit = Math.min(
         100,
-        Math.max(10, limitOverride ?? backupData.items.length)
+        Math.max(10, limitOverride ?? backupData.items.length + expandedDelta)
       );
       try {
         const response = await fetch(
@@ -389,7 +410,7 @@ export function BackupRestoreCard({
         // Ignore transient reload failures after mutation.
       }
     },
-    [backupData.items.length]
+    [backupData.hasMore, backupData.items.length]
   );
 
   async function executeBackupAction({
