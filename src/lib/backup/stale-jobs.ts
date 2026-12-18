@@ -2,7 +2,7 @@ import { and, eq, lt } from 'drizzle-orm';
 import { db } from '@/db';
 import { backupJobs } from '@/db/schema';
 
-/** pg_dump has a 120s timeout, so a BERJALAN row older than this cannot belong to a live process. */
+/** The backup lock TTL is 15 min, so a BERJALAN row older than this cannot belong to a live run. */
 export const STALE_BACKUP_JOB_AGE_MS = 60 * 60 * 1000;
 export const STALE_BACKUP_JOB_MESSAGE =
   'Proses backup terhenti (worker dimulai ulang)';

@@ -6,7 +6,7 @@ export type PreRestoreSnapshot = {
 export type RestoreSequenceInput = {
   createPreRestoreSnapshot: () => Promise<PreRestoreSnapshot>;
   downloadTargetBackup: () => Promise<Buffer>;
-  applyDump: (dumpBuffer: Buffer) => Promise<void>;
+  applySnapshot: (snapshotBuffer: Buffer) => Promise<void>;
 };
 
 export type RestoreSequenceResult = {
@@ -48,7 +48,7 @@ export class RestoreRollbackFailedError extends Error {
 }
 
 /**
- * Executes the ordered restore flow: pre-restore snapshot, target download, apply dump, and automatic rollback on failure.
+ * Executes the ordered restore flow: pre-restore snapshot, target download, apply snapshot, and automatic rollback on failure.
  */
 export async function executeRestoreSequence(
   input: RestoreSequenceInput
@@ -57,11 +57,11 @@ export async function executeRestoreSequence(
   const targetBuffer = await input.downloadTargetBackup();
 
   try {
-    await input.applyDump(targetBuffer);
+    await input.applySnapshot(targetBuffer);
     return { preRestoreBackupId: preSnapshot.id };
   } catch (restoreError) {
     try {
-      await input.applyDump(preSnapshot.buffer);
+      await input.applySnapshot(preSnapshot.buffer);
     } catch (rollbackError) {
       throw new RestoreRollbackFailedError(
         'Restore gagal dan rollback ke snapshot pra-restore juga gagal',
