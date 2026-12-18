@@ -25,7 +25,7 @@ export const DEFAULT_AUTO_BACKUP_SETTINGS = {
   backupTime: DEFAULT_BACKUP_TIME,
 };
 
-/** One scheduler tick: load settings + last run, decide, run. Returns whether a backup was started. */
+/** One cron tick: load settings + last run, decide, run. Returns whether a backup was started. */
 export async function runAutoBackupTick(
   now: Date = new Date(),
   deps: AutoBackupTickDeps = {}
@@ -63,7 +63,7 @@ export async function runAutoBackupTick(
   const run =
     deps.runBackup ?? (() => runBackupJob({ triggerType: 'OTOMATIS' }));
 
-  // No row yet: mirror getSystemSettings() fallbacks so the worker matches what the UI shows.
+  // No row yet: mirror getSystemSettings() fallbacks so the cron matches what the UI shows.
   const settings = (await loadSettings()) ?? DEFAULT_AUTO_BACKUP_SETTINGS;
   const last = await loadLast();
   if (

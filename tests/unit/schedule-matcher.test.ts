@@ -38,18 +38,50 @@ describe('shouldTriggerAutoBackup', () => {
     expect(shouldTriggerAutoBackup(base({ enabled: false }))).toBe(false);
   });
 
-  it('does not trigger at the wrong minute', () => {
+  it('catches up after the configured time when no run happened today', () => {
     expect(
-      shouldTriggerAutoBackup(base({ now: new Date('2026-12-17T02:01:00+07:00') }))
+      shouldTriggerAutoBackup(
+        base({
+          now: new Date('2026-12-17T03:10:00+07:00'),
+          lastSuccessOrRunningAt: new Date('2026-12-16T02:00:05+07:00'),
+        })
+      )
+    ).toBe(true);
+  });
+
+  it('does not trigger before the configured time', () => {
+    expect(
+      shouldTriggerAutoBackup(
+        base({ now: new Date('2026-12-17T01:59:59+07:00') })
+      )
     ).toBe(false);
+  });
+
+  it('does not trigger again on the same local day after a catch-up run', () => {
+    const first = new Date('2026-12-17T03:10:00+07:00');
+    expect(shouldTriggerAutoBackup(base({ now: first }))).toBe(true);
     expect(
-      shouldTriggerAutoBackup(base({ now: new Date('2026-12-17T01:59:59+07:00') }))
+      shouldTriggerAutoBackup(
+        base({
+          now: new Date('2026-12-17T04:10:00+07:00'),
+          lastSuccessOrRunningAt: first,
+        })
+      )
     ).toBe(false);
   });
 
   it('WEEKLY triggers only on Sunday', () => {
     // 2026-12-17 is Thursday, 2026-12-20 is Sunday
     expect(shouldTriggerAutoBackup(base({ frequency: 'WEEKLY' }))).toBe(false);
+    // Monday, well past backupTime
+    expect(
+      shouldTriggerAutoBackup(
+        base({
+          frequency: 'WEEKLY',
+          now: new Date('2026-12-21T09:00:00+07:00'),
+        })
+      )
+    ).toBe(false);
     expect(
       shouldTriggerAutoBackup(
         base({

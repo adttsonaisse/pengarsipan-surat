@@ -46,8 +46,10 @@ function normalizeHhmm(value: string): string {
 }
 
 /**
- * Pure decision: should an automatic backup start at `now`?
- * Evaluated in APP_TIMEZONE (default Asia/Jakarta).
+ * Pure decision ("due since"): is an automatic backup due at `now`?
+ * True when enabled, today is a matching day, local time is at or past `backupTime`, and no
+ * successful/running backup exists yet on this local day. Cron may fire at any time (daily on
+ * Vercel Hobby), so a run later than `backupTime` still catches up. Evaluated in APP_TIMEZONE.
  */
 export function shouldTriggerAutoBackup(
   input: AutoBackupScheduleInput
@@ -58,7 +60,7 @@ export function shouldTriggerAutoBackup(
   const tz = getAppTimezone();
   const local = localParts(input.now, tz);
 
-  if (local.hhmm !== normalizeHhmm(input.backupTime)) {
+  if (local.hhmm < normalizeHhmm(input.backupTime)) {
     return false;
   }
   if (input.frequency === 'WEEKLY' && local.weekday !== 'Sun') {

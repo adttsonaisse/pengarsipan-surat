@@ -1,4 +1,4 @@
-// Bundles the scheduler worker and the production migrator/bootstrap into self-contained
+// Bundles the production migrator/bootstrap into self-contained
 // ESM files so the standalone image needs neither tsx nor the TypeScript sources.
 import { build } from 'esbuild';
 
@@ -9,7 +9,7 @@ const shared = {
   target: 'node22',
   tsconfig: 'tsconfig.json',
   external: ['pg-native'],
-  // Bundled CJS code (pg, node-cron, next/server pulled in via the rbac helpers)
+  // Bundled CJS code (pg, next/server pulled in via the rbac helpers)
   // expects require/__filename/__dirname, which ESM does not provide.
   banner: {
     js: [
@@ -24,11 +24,6 @@ const shared = {
   logLevel: 'info',
 };
 
-await build({
-  ...shared,
-  entryPoints: ['src/workers/scheduler.ts'],
-  outfile: 'dist/workers/scheduler.mjs',
-});
 await build({
   ...shared,
   entryPoints: ['src/db/migrate.ts'],
