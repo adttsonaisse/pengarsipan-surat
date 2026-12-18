@@ -2,6 +2,8 @@ import bcrypt from 'bcryptjs';
 import { and, asc, eq, ne, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '@/db';
+import { isForeignKeyConstraintError, isUniqueConstraintError } from '@/lib/db/errors';
+import { withImmediateTx } from '@/lib/db/tx';
 import {
   departments,
   dispositionRecipients,
@@ -188,18 +190,6 @@ export function getAdminErrorInfo(
   return null;
 }
 
-function hasPgErrorCode(error: unknown, targetCode: string): boolean {
-  let current: unknown = error;
-  for (let depth = 0; depth < 4 && current && typeof current === 'object'; depth += 1) {
-    const record = current as { code?: unknown; cause?: unknown };
-    if (record.code === targetCode) {
-      return true;
-    }
-    current = record.cause;
-  }
-  return false;
-}
-
 function toIsoString(value: Date | string): string {
   return value instanceof Date
     ? value.toISOString()
@@ -325,8 +315,8 @@ export async function listDepartments(): Promise<DepartmentItem[]> {
       id: departments.id,
       name: departments.name,
       picName: departments.picName,
-      userCount: sql<number>`count(distinct ${users.id})::int`,
-      dispositionCount: sql<number>`count(distinct ${dispositionRecipients.id})::int`,
+      userCount: sql<number>`CAST(count(distinct ${users.id}) AS INTEGER)`,
+      dispositionCount: sql<number>`CAST(count(distinct ${dispositionRecipients.id}) AS INTEGER)`,
     })
     .from(departments)
     .leftJoin(users, eq(users.departmentId, departments.id))
@@ -362,7 +352,7 @@ export async function createDepartment(
   const data = parsed.data;
 
   try {
-    return await db.transaction(async (tx) => {
+    return await withImmediateTx(db, async (tx) => {
       await assertUniqueDepartmentName(tx, data.name);
 
       const [created] = await tx
@@ -404,7 +394,7 @@ export async function createDepartment(
       };
     });
   } catch (error) {
-    if (hasPgErrorCode(error, '23505')) {
+    if (isUniqueConstraintError(error)) {
       throw new AdminConflictError('Nama bagian sudah ada');
     }
     throw error;
@@ -433,7 +423,7 @@ export async function updateDepartment(
   const data = parsed.data;
 
   try {
-    return await db.transaction(async (tx) => {
+    return await withImmediateTx(db, async (tx) => {
       const [existing] = await tx
         .select({
           id: departments.id,
@@ -472,11 +462,11 @@ export async function updateDepartment(
 
       const [[userCountRow], [dispCountRow]] = await Promise.all([
         tx
-          .select({ count: sql<number>`count(*)::int` })
+          .select({ count: sql<number>`CAST(count(*) AS INTEGER)` })
           .from(users)
           .where(eq(users.departmentId, normalizedId)),
         tx
-          .select({ count: sql<number>`count(*)::int` })
+          .select({ count: sql<number>`CAST(count(*) AS INTEGER)` })
           .from(dispositionRecipients)
           .where(eq(dispositionRecipients.departmentId, normalizedId)),
       ]);
@@ -506,7 +496,7 @@ export async function updateDepartment(
       };
     });
   } catch (error) {
-    if (hasPgErrorCode(error, '23505')) {
+    if (isUniqueConstraintError(error)) {
       throw new AdminConflictError('Nama bagian sudah ada');
     }
     throw error;
@@ -526,7 +516,7 @@ export async function deleteDepartment(
   const normalizedId = id.toLowerCase();
 
   try {
-    await db.transaction(async (tx) => {
+    await withImmediateTx(db, async (tx) => {
       const [existing] = await tx
         .select({
           id: departments.id,
@@ -582,7 +572,7 @@ export async function deleteDepartment(
       );
     });
   } catch (error) {
-    if (hasPgErrorCode(error, '23503')) {
+    if (isForeignKeyConstraintError(error)) {
       throw new AdminConflictError(DEPARTMENT_IN_USE_MESSAGE);
     }
     throw error;
@@ -624,7 +614,7 @@ export async function createUser(
     data.role === 'BAGIAN' ? (data.departmentId ?? null) : null;
 
   try {
-    return await db.transaction(async (tx) => {
+    return await withImmediateTx(db, async (tx) => {
       await assertUniqueUserEmail(tx, data.email);
       const departmentName = await resolveVerifiedDepartmentName(
         tx,
@@ -670,7 +660,7 @@ export async function createUser(
       return toUserItem(created, departmentName);
     });
   } catch (error) {
-    if (hasPgErrorCode(error, '23505')) {
+    if (isUniqueConstraintError(error)) {
       throw new AdminConflictError('Email sudah terdaftar');
     }
     throw error;
@@ -700,7 +690,7 @@ export async function updateUser(
   const data = parsed.data;
 
   try {
-    return await db.transaction(async (tx) => {
+    return await withImmediateTx(db, async (tx) => {
       const [existing] = await tx
         .select({
           id: users.id,
@@ -728,8 +718,7 @@ export async function updateUser(
         const activeAdmins = await tx
           .select({ id: users.id })
           .from(users)
-          .where(and(eq(users.role, 'ADMIN'), eq(users.isActive, true)))
-          .for('update');
+          .where(and(eq(users.role, 'ADMIN'), eq(users.isActive, true)));
 
         assertNotRemovingLastAdmin({
           targetWasActiveAdmin: true,
@@ -810,7 +799,7 @@ export async function updateUser(
       return toUserItem(updated, departmentName);
     });
   } catch (error) {
-    if (hasPgErrorCode(error, '23505')) {
+    if (isUniqueConstraintError(error)) {
       throw new AdminConflictError('Email sudah terdaftar');
     }
     throw error;

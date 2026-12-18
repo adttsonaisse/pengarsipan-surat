@@ -644,8 +644,7 @@ describe('Other Documents API Routes', () => {
             .mockReturnValueOnce({
               from: vi.fn().mockReturnValue({
                 where: vi.fn().mockReturnValue({
-                  limit: vi.fn().mockReturnValue({
-                    for: vi.fn().mockResolvedValue([
+                  limit: vi.fn().mockResolvedValue([
                       {
                         id: DOC_ID,
                         title: 'Judul Lama',
@@ -656,7 +655,6 @@ describe('Other Documents API Routes', () => {
                         createdBy: STAF_TU_USER.id,
                       },
                     ]),
-                  }),
                 }),
               }),
             })
@@ -780,14 +778,12 @@ describe('Other Documents API Routes', () => {
             .mockReturnValueOnce({
               from: vi.fn().mockReturnValue({
                 where: vi.fn().mockReturnValue({
-                  limit: vi.fn().mockReturnValue({
-                    for: vi.fn().mockResolvedValue([
+                  limit: vi.fn().mockResolvedValue([
                       {
                         id: DOC_ID,
                         fileAssetId: FILE_ASSET_ID,
                       },
                     ]),
-                  }),
                 }),
               }),
             })
@@ -968,14 +964,12 @@ describe('Other Documents API Routes', () => {
             .mockReturnValueOnce({
               from: vi.fn().mockReturnValue({
                 where: vi.fn().mockReturnValue({
-                  limit: vi.fn().mockReturnValue({
-                    for: vi.fn().mockResolvedValue([
+                  limit: vi.fn().mockResolvedValue([
                       {
                         id: DOC_ID,
                         fileAssetId: FILE_ASSET_ID,
                       },
                     ]),
-                  }),
                 }),
               }),
             })

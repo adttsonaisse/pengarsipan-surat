@@ -809,7 +809,7 @@ describe('Settings & Admin API Route Handlers', () => {
         delete: vi.fn().mockReturnValue({
           where: vi.fn().mockReturnValue({
             returning: vi.fn().mockRejectedValue({
-              cause: { code: '23503' },
+              cause: { code: 'SQLITE_CONSTRAINT_FOREIGNKEY' },
             }),
           }),
         }),
@@ -1063,9 +1063,7 @@ describe('Settings & Admin API Route Handlers', () => {
           })
           .mockReturnValueOnce({
             from: vi.fn().mockReturnValue({
-              where: vi.fn().mockReturnValue({
-                for: vi.fn().mockResolvedValue([{ id: ADMIN_USER.id }]),
-              }),
+              where: vi.fn().mockResolvedValue([{ id: ADMIN_USER.id }]),
             }),
           }),
       };
@@ -1116,14 +1114,12 @@ describe('Settings & Admin API Route Handlers', () => {
           // 2: active admins lock (2 active admins exist)
           .mockReturnValueOnce({
             from: vi.fn().mockReturnValue({
-              where: vi.fn().mockReturnValue({
-                for: vi
+              where: vi
                   .fn()
                   .mockResolvedValue([
                     { id: ADMIN_USER.id },
                     { id: SECOND_ADMIN_ID },
                   ]),
-              }),
             }),
           }),
         update: vi.fn().mockReturnValue({
@@ -1255,9 +1251,7 @@ describe('Settings & Admin API Route Handlers', () => {
           })
           .mockReturnValueOnce({
             from: vi.fn().mockReturnValue({
-              where: vi.fn().mockReturnValue({
-                for: vi.fn().mockResolvedValue([{ id: ADMIN_USER.id }]),
-              }),
+              where: vi.fn().mockResolvedValue([{ id: ADMIN_USER.id }]),
             }),
           }),
       };

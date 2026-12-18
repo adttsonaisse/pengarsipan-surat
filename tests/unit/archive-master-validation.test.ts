@@ -280,7 +280,7 @@ describe('Letter Categories & Document Types API Routes', () => {
     it('returns 409 "Kategori sudah ada" when DB throws 23505 unique violation directly or via cause', async () => {
       mockRequireApiSession.mockResolvedValueOnce({ user: STAF_TU_USER });
       mockSelectWhereLimit([]);
-      mockInsertReject({ code: '23505' });
+      mockInsertReject({ code: 'SQLITE_CONSTRAINT_UNIQUE' });
 
       const directErrRes = await postLetterCategory(
         makeJsonPostRequest('http://localhost:3000/api/letter-categories', {
@@ -294,7 +294,7 @@ describe('Letter Categories & Document Types API Routes', () => {
       mockSelectWhereLimit([]);
       mockInsertReject({
         message: 'Failed query',
-        cause: { code: '23505' },
+        cause: { code: 'SQLITE_CONSTRAINT_UNIQUE' },
       });
 
       const causeErrRes = await postLetterCategory(
@@ -428,7 +428,7 @@ describe('Letter Categories & Document Types API Routes', () => {
       mockRequireApiSession.mockResolvedValueOnce({ user: STAF_TU_USER });
       mockSelectWhereLimit([]);
       mockSelectCount(6);
-      mockInsertReject({ cause: { code: '23505' } });
+      mockInsertReject({ cause: { code: 'SQLITE_CONSTRAINT_UNIQUE' } });
 
       const constraintRes = await postDocumentType(
         makeJsonPostRequest('http://localhost:3000/api/document-types', {

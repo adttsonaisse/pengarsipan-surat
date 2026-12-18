@@ -1,6 +1,8 @@
-import { and, desc, eq, ilike, isNull, or, sql } from 'drizzle-orm';
+import { and, desc, eq, isNull, or, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db, type Database } from '@/db';
+import { likeInsensitive } from '@/lib/db/like';
+import { withImmediateTx } from '@/lib/db/tx';
 import {
   documentTypes,
   fileAssets,
@@ -301,8 +303,8 @@ function buildOtherDocumentWhereClause(filter: {
   if (filter.q) {
     const pattern = `%${escapeLikePattern(filter.q)}%`;
     const searchPredicate = or(
-      ilike(otherDocuments.title, pattern),
-      ilike(otherDocuments.notes, pattern)
+      likeInsensitive(otherDocuments.title, pattern),
+      likeInsensitive(otherDocuments.notes, pattern)
     );
     if (searchPredicate) {
       conditions.push(searchPredicate);
@@ -385,14 +387,14 @@ export async function listOtherDocuments(
   const whereClause = buildOtherDocumentWhereClause(normalized);
 
   const [allCountRow] = await db
-    .select({ count: sql<number>`count(*)::int` })
+    .select({ count: sql<number>`CAST(count(*) AS INTEGER)` })
     .from(otherDocuments)
     .where(isNull(otherDocuments.deletedAt));
 
   const totalAll = Number(allCountRow?.count ?? 0);
 
   const [totalRow] = await db
-    .select({ count: sql<number>`count(*)::int` })
+    .select({ count: sql<number>`CAST(count(*) AS INTEGER)` })
     .from(otherDocuments)
     .where(whereClause);
 
@@ -520,7 +522,7 @@ export async function createOtherDocument(
   }
   const data = parsed.data;
 
-  return db.transaction(async (tx) => {
+  return withImmediateTx(db, async (tx) => {
     const attachedAsset = await attachPendingFileAsset(tx, data.fileAssetId);
 
     const [docType] = await tx
@@ -614,13 +616,12 @@ export async function updateOtherDocument(
   }
   const data = parsed.data;
 
-  return db.transaction(async (tx) => {
+  return withImmediateTx(db, async (tx) => {
     const [existing] = await tx
       .select()
       .from(otherDocuments)
       .where(and(eq(otherDocuments.id, id), isNull(otherDocuments.deletedAt)))
-      .limit(1)
-      .for('update');
+      .limit(1);
 
     if (!existing) {
       throw new OtherDocumentNotFoundError();
@@ -733,7 +734,7 @@ export async function softDeleteOtherDocument(
     throw new OtherDocumentValidationError('ID dokumen tidak valid');
   }
 
-  await db.transaction(async (tx) => {
+  await withImmediateTx(db, async (tx) => {
     const now = new Date();
     const [deleted] = await tx
       .update(otherDocuments)

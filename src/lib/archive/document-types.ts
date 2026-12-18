@@ -1,5 +1,6 @@
 import { and, asc, eq, isNull, sql } from 'drizzle-orm';
 import { db } from '@/db';
+import { withImmediateTx } from '@/lib/db/tx';
 import { documentTypes, otherDocuments } from '@/db/schema';
 import { recordAuditLog } from '@/lib/audit';
 import {
@@ -48,7 +49,7 @@ export async function listDocumentTypes(): Promise<DocumentTypeItem[]> {
       id: documentTypes.id,
       name: documentTypes.name,
       badgeColor: documentTypes.badgeColor,
-      count: sql<number>`count(${otherDocuments.id})::int`,
+      count: sql<number>`CAST(count(${otherDocuments.id}) AS INTEGER)`,
     })
     .from(documentTypes)
     .leftJoin(
@@ -93,12 +94,12 @@ export async function createDocumentType(
   }
 
   const [countRow] = await db
-    .select({ count: sql<number>`count(*)::int` })
+    .select({ count: sql<number>`CAST(count(*) AS INTEGER)` })
     .from(documentTypes);
   const badgeColor = getNextDocumentTypeBadgeColor(Number(countRow?.count ?? 0));
 
   try {
-    return await db.transaction(async (tx) => {
+    return await withImmediateTx(db, async (tx) => {
       const [created] = await tx
         .insert(documentTypes)
         .values({

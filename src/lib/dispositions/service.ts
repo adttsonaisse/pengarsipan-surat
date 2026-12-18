@@ -3,13 +3,14 @@ import {
   asc,
   desc,
   eq,
-  ilike,
   inArray,
   isNull,
   or,
   sql,
 } from 'drizzle-orm';
 import { db, type Database } from '@/db';
+import { likeInsensitive } from '@/lib/db/like';
+import { withImmediateTx } from '@/lib/db/tx';
 import {
   departments,
   dispositionRecipients,
@@ -367,7 +368,7 @@ export async function createDisposition(
   }
   const data = parsed.data;
 
-  return db.transaction(async (tx) => {
+  return withImmediateTx(db, async (tx) => {
     const [letter] = await tx
       .select({
         id: letters.id,
@@ -558,7 +559,7 @@ export async function listDispositions(
   const countRows = await db
     .select({
       status: dispositionRecipients.status,
-      count: sql<number>`count(*)::int`,
+      count: sql<number>`CAST(count(*) AS INTEGER)`,
     })
     .from(dispositionRecipients)
     .innerJoin(
@@ -593,9 +594,9 @@ export async function listDispositions(
   if (normalized.q) {
     const pattern = `%${escapeLikePattern(normalized.q)}%`;
     const predicate = or(
-      ilike(letters.letterNumber, pattern),
-      ilike(letters.title, pattern),
-      ilike(departments.name, pattern)
+      likeInsensitive(letters.letterNumber, pattern),
+      likeInsensitive(letters.title, pattern),
+      likeInsensitive(departments.name, pattern)
     );
     if (predicate) {
       listConditions.push(predicate);
@@ -604,7 +605,7 @@ export async function listDispositions(
   const listWhere = and(...listConditions);
 
   const [totalRow] = await db
-    .select({ count: sql<number>`count(*)::int` })
+    .select({ count: sql<number>`CAST(count(*) AS INTEGER)` })
     .from(dispositionRecipients)
     .innerJoin(
       dispositions,
@@ -849,7 +850,7 @@ export async function updateDispositionRecipient(
   }
   const data = parsed.data;
 
-  return db.transaction(async (tx) => {
+  return withImmediateTx(db, async (tx) => {
     const [existing] = await tx
       .select({
         recipientId: dispositionRecipients.id,
@@ -983,7 +984,7 @@ export async function getUnreadDispositionCount(
   }
 
   const [row] = await db
-    .select({ count: sql<number>`count(*)::int` })
+    .select({ count: sql<number>`CAST(count(*) AS INTEGER)` })
     .from(dispositionRecipients)
     .innerJoin(
       dispositions,
@@ -1022,7 +1023,7 @@ export async function listRecentActionableDispositions(
 
   const [countRows, rows] = await Promise.all([
     db
-      .select({ count: sql<number>`count(*)::int` })
+      .select({ count: sql<number>`CAST(count(*) AS INTEGER)` })
       .from(dispositionRecipients)
       .innerJoin(
         dispositions,

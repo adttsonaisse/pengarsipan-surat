@@ -1,5 +1,6 @@
 import { eq } from 'drizzle-orm';
 import { db } from '@/db';
+import { withImmediateTx } from '@/lib/db/tx';
 import {
   DEFAULT_AI_DATE_PROMPT,
   systemSettings,
@@ -176,7 +177,7 @@ export async function updateSystemSettings(
     setValues.backupTime = data.backupTime;
   }
 
-  return db.transaction(async (tx) => {
+  return withImmediateTx(db, async (tx) => {
     const [updated] = await tx
       .insert(systemSettings)
       .values({

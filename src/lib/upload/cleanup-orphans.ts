@@ -1,18 +1,21 @@
 import { and, eq, lt, type SQL } from 'drizzle-orm';
-import { db } from '@/db';
+import { db as defaultDb, type Database } from '@/db';
 import { fileAssets } from '@/db/schema';
+import { isForeignKeyConstraintError } from '@/lib/db/errors';
+import { withImmediateTx } from '@/lib/db/tx';
 import { getStorageProvider } from '@/lib/storage';
 
 export type StaleAssetRow = { id: string; storageKey: string };
 
 export type RowTx = {
-  /** SELECT ... FOR UPDATE of a row that is still stale PENDING; null if not. */
+  /** Re-reads (inside an immediate write transaction) a row that is still stale PENDING; null if not. */
   lockStalePending: (id: string, cutoff: Date) => Promise<StaleAssetRow | null>;
   /** DELETE guarded by status='PENDING'; true only if a row was removed. */
   deleteGuarded: (id: string) => Promise<boolean>;
 };
 
 export type CleanupDeps = {
+  db?: Database;
   now?: () => Date;
   findStalePending?: (cutoff: Date) => Promise<StaleAssetRow[]>;
   /** Runs fn inside a DB transaction (rolls back if fn throws). */
@@ -22,8 +25,6 @@ export type CleanupDeps = {
   storage?: { delete: (storageKey: string) => Promise<void> };
 };
 
-const PG_FOREIGN_KEY_VIOLATION = '23503';
-
 /** Only PENDING rows uploaded before `cutoff`; ATTACHED/ORPHANED are never matched. */
 export function buildStalePendingCondition(cutoff: Date): SQL {
   return and(
@@ -32,13 +33,7 @@ export function buildStalePendingCondition(cutoff: Date): SQL {
   ) as SQL;
 }
 
-function isForeignKeyViolation(error: unknown): boolean {
-  const code = (error as { code?: unknown; cause?: { code?: unknown } } | null);
-  return (
-    code?.code === PG_FOREIGN_KEY_VIOLATION ||
-    code?.cause?.code === PG_FOREIGN_KEY_VIOLATION
-  );
-}
+const isForeignKeyViolation = isForeignKeyConstraintError;
 
 /**
  * Removes PENDING uploads older than `maxAgeHours` (storage object first, then DB row).
@@ -48,6 +43,7 @@ export async function cleanupOrphanedUploads(
   maxAgeHours = 24,
   deps: CleanupDeps = {}
 ): Promise<{ deletedCount: number }> {
+  const db = deps.db ?? defaultDb;
   const now = (deps.now ?? (() => new Date()))();
   const cutoff = new Date(now.getTime() - maxAgeHours * 60 * 60 * 1000);
 
@@ -61,7 +57,7 @@ export async function cleanupOrphanedUploads(
   const withRowTx =
     deps.withRowTx ??
     (<T>(fn: (tx: RowTx) => Promise<T>) =>
-      db.transaction((tx) =>
+      withImmediateTx(db, (tx) =>
         fn({
           lockStalePending: async (id, c) => {
             const [row] = await tx
@@ -70,7 +66,7 @@ export async function cleanupOrphanedUploads(
               .where(
                 and(eq(fileAssets.id, id), buildStalePendingCondition(c))
               )
-              .for('update');
+              .limit(1);
             return row ?? null;
           },
           deleteGuarded: async (id) => {

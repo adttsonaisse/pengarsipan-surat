@@ -1,5 +1,6 @@
-import { PgDialect } from 'drizzle-orm/pg-core';
 import { describe, it, expect, vi } from 'vitest';
+import { fileAssets, users } from '@/db/schema';
+import { createTestDb } from '../support/test-db';
 import {
   buildStalePendingCondition,
   cleanupOrphanedUploads,
@@ -34,15 +35,49 @@ function makeDeps(
 }
 
 describe('buildStalePendingCondition', () => {
-  it('binds PENDING to status and the cutoff to uploaded_at', () => {
-    const cutoff = new Date('2026-12-16T12:00:00Z');
-    const q = new PgDialect().sqlToQuery(buildStalePendingCondition(cutoff));
-    expect(q.sql).toMatch(/"status" = \$1/);
-    expect(q.sql).toMatch(/"uploaded_at" < \$2/);
-    expect(q.params[0]).toBe('PENDING');
-    const date = q.params[1];
-    expect(new Date(date as string | Date).getTime()).toBe(cutoff.getTime());
-    expect(q.params).toHaveLength(2);
+  it('matches only PENDING rows uploaded before the cutoff (real SQLite)', async () => {
+    const ctx = await createTestDb();
+    try {
+      const [user] = await ctx.db
+        .insert(users)
+        .values({
+          fullName: 'U',
+          email: 'u@example.test',
+          passwordHash: 'x',
+          jobTitle: 'j',
+          role: 'ADMIN',
+        })
+        .returning();
+      const cutoff = new Date('2026-12-16T12:00:00Z');
+      const base = {
+        originalFilename: 'a.pdf',
+        mimeType: 'application/pdf',
+        originalSizeBytes: 1,
+        storedSizeBytes: 1,
+        storageDriver: 'LOCAL' as const,
+        uploadedBy: user.id,
+      };
+      const mk = (key: string, status: 'PENDING' | 'ATTACHED' | 'ORPHANED', at: Date) =>
+        ctx.db.insert(fileAssets).values({
+          ...base,
+          storageKey: key,
+          storagePath: key,
+          status,
+          uploadedAt: at,
+        });
+      await mk('old-pending', 'PENDING', new Date(cutoff.getTime() - 1000));
+      await mk('new-pending', 'PENDING', new Date(cutoff.getTime() + 1000));
+      await mk('old-attached', 'ATTACHED', new Date(cutoff.getTime() - 1000));
+      await mk('old-orphaned', 'ORPHANED', new Date(cutoff.getTime() - 1000));
+
+      const rows = await ctx.db
+        .select({ key: fileAssets.storageKey })
+        .from(fileAssets)
+        .where(buildStalePendingCondition(cutoff));
+      expect(rows.map((r) => r.key)).toEqual(['old-pending']);
+    } finally {
+      await ctx.cleanup();
+    }
   });
 });
 
@@ -103,7 +138,7 @@ describe('cleanupOrphanedUploads', () => {
   });
 
   it('FK violation: marks ORPHANED (guarded dep) and does not count', async () => {
-    const fk = Object.assign(new Error('fk'), { code: '23503' });
+    const fk = Object.assign(new Error('fk'), { code: 'SQLITE_CONSTRAINT_FOREIGNKEY' });
     const { deps } = makeDeps([{ id: 'a', storageKey: 'k/a' }], {}, {
       deleteGuarded: vi.fn(async () => {
         throw fk;

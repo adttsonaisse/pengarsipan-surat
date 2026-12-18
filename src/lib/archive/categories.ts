@@ -1,6 +1,8 @@
 import { and, asc, eq, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '@/db';
+import { isUniqueConstraintError } from '@/lib/db/errors';
+import { withImmediateTx } from '@/lib/db/tx';
 import { letterCategories, letters } from '@/db/schema';
 import { recordAuditLog } from '@/lib/audit';
 import { normalizeLabel } from '@/lib/normalize';
@@ -32,26 +34,10 @@ export class LabelValidationError extends Error {
 }
 
 /**
- * Checks whether a database error represents a PostgreSQL unique constraint violation (`23505`).
+ * Checks whether a database error represents a unique constraint violation.
  */
 export function isUniqueViolationError(error: unknown): boolean {
-  if (!error || typeof error !== 'object') {
-    return false;
-  }
-
-  const record = error as { code?: unknown; cause?: unknown };
-  if (record.code === '23505') {
-    return true;
-  }
-
-  if (record.cause && typeof record.cause === 'object') {
-    const cause = record.cause as { code?: unknown };
-    if (cause.code === '23505') {
-      return true;
-    }
-  }
-
-  return false;
+  return isUniqueConstraintError(error);
 }
 
 /**
@@ -109,7 +95,7 @@ export async function listLetterCategories(): Promise<LetterCategoryItem[]> {
     .select({
       id: letterCategories.id,
       name: letterCategories.name,
-      count: sql<number>`count(${letters.id})::int`,
+      count: sql<number>`CAST(count(${letters.id}) AS INTEGER)`,
     })
     .from(letterCategories)
     .leftJoin(
@@ -146,7 +132,7 @@ export async function createLetterCategory(
   }
 
   try {
-    return await db.transaction(async (tx) => {
+    return await withImmediateTx(db, async (tx) => {
       const [created] = await tx
         .insert(letterCategories)
         .values({
