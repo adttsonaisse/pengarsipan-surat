@@ -97,43 +97,46 @@ export async function createDocumentType(
     .from(documentTypes);
   const badgeColor = getNextDocumentTypeBadgeColor(Number(countRow?.count ?? 0));
 
-  let created: { id: string; name: string; badgeColor: string } | undefined;
   try {
-    const rows = await db
-      .insert(documentTypes)
-      .values({
-        name,
-        normalizedName,
-        badgeColor,
-      })
-      .returning({
-        id: documentTypes.id,
-        name: documentTypes.name,
-        badgeColor: documentTypes.badgeColor,
-      });
-    created = rows[0];
+    return await db.transaction(async (tx) => {
+      const [created] = await tx
+        .insert(documentTypes)
+        .values({
+          name,
+          normalizedName,
+          badgeColor,
+        })
+        .returning({
+          id: documentTypes.id,
+          name: documentTypes.name,
+          badgeColor: documentTypes.badgeColor,
+        });
+
+      if (!created) {
+        throw new Error('Gagal membuat jenis dokumen');
+      }
+
+      await recordAuditLog(
+        {
+          actorUserId,
+          action: 'DOCUMENT_TYPE_CREATED',
+          entityType: 'document_type',
+          entityId: created.id,
+          metadata: {
+            name: created.name,
+            normalizedName,
+            badgeColor: created.badgeColor,
+          },
+        },
+        tx
+      );
+
+      return created;
+    });
   } catch (error) {
     if (isUniqueViolationError(error)) {
       throw new DuplicateLabelError('Jenis dokumen sudah ada');
     }
     throw error;
   }
-
-  if (!created) {
-    throw new Error('Gagal membuat jenis dokumen');
-  }
-
-  await recordAuditLog({
-    actorUserId,
-    action: 'DOCUMENT_TYPE_CREATED',
-    entityType: 'document_type',
-    entityId: created.id,
-    metadata: {
-      name: created.name,
-      normalizedName,
-      badgeColor: created.badgeColor,
-    },
-  });
-
-  return created;
 }

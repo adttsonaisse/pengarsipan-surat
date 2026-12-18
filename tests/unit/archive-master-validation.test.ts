@@ -6,6 +6,7 @@ const mockRequireApiSession = vi.fn();
 const mockRecordAuditLog = vi.fn();
 const mockDbSelect = vi.fn();
 const mockDbInsert = vi.fn();
+const mockDbTransaction = vi.fn();
 
 vi.mock('@/lib/auth/rbac', () => ({
   requireApiSession: (...args: unknown[]) => mockRequireApiSession(...args),
@@ -19,6 +20,7 @@ vi.mock('@/db', () => ({
   db: {
     select: (...args: unknown[]) => mockDbSelect(...args),
     insert: (...args: unknown[]) => mockDbInsert(...args),
+    transaction: (...args: unknown[]) => mockDbTransaction(...args),
   },
 }));
 
@@ -80,14 +82,22 @@ function mockSelectListWithCount(rows: unknown[]) {
 function mockInsertReturning(rows: unknown[]) {
   const returning = vi.fn().mockResolvedValue(rows);
   const values = vi.fn().mockReturnValue({ returning });
-  mockDbInsert.mockReturnValueOnce({ values });
-  return { values, returning };
+  const txInsert = vi.fn().mockReturnValue({ values });
+  const tx = { insert: txInsert };
+  mockDbTransaction.mockImplementationOnce(
+    async (cb: (txArg: typeof tx) => Promise<unknown>) => cb(tx)
+  );
+  return { tx, txInsert, values, returning };
 }
 
 function mockInsertReject(error: unknown) {
   const returning = vi.fn().mockRejectedValue(error);
   const values = vi.fn().mockReturnValue({ returning });
-  mockDbInsert.mockReturnValueOnce({ values });
+  const txInsert = vi.fn().mockReturnValue({ values });
+  const tx = { insert: txInsert };
+  mockDbTransaction.mockImplementationOnce(
+    async (cb: (txArg: typeof tx) => Promise<unknown>) => cb(tx)
+  );
 }
 
 function makeJsonPostRequest(url: string, body: unknown): NextRequest {
@@ -158,6 +168,7 @@ describe('Letter Categories & Document Types API Routes', () => {
     mockRecordAuditLog.mockReset();
     mockDbSelect.mockReset();
     mockDbInsert.mockReset();
+    mockDbTransaction.mockReset();
   });
 
   describe('GET /api/letter-categories', () => {
@@ -209,6 +220,7 @@ describe('Letter Categories & Document Types API Routes', () => {
 
       expect(res.status).toBe(403);
       expect(mockRequireApiSession).toHaveBeenCalledWith(['ADMIN', 'STAF_TU']);
+      expect(mockDbTransaction).not.toHaveBeenCalled();
       expect(mockDbInsert).not.toHaveBeenCalled();
     });
 
@@ -244,6 +256,7 @@ describe('Letter Categories & Document Types API Routes', () => {
         })
       );
       expect(over80Res.status).toBe(400);
+      expect(mockDbTransaction).not.toHaveBeenCalled();
       expect(mockDbInsert).not.toHaveBeenCalled();
     });
 
@@ -259,6 +272,7 @@ describe('Letter Categories & Document Types API Routes', () => {
 
       expect(res.status).toBe(409);
       expect(await res.json()).toEqual({ error: 'Kategori sudah ada' });
+      expect(mockDbTransaction).not.toHaveBeenCalled();
       expect(mockDbInsert).not.toHaveBeenCalled();
       expect(mockRecordAuditLog).not.toHaveBeenCalled();
     });
@@ -293,10 +307,10 @@ describe('Letter Categories & Document Types API Routes', () => {
       expect(mockRecordAuditLog).not.toHaveBeenCalled();
     });
 
-    it('creates category, records audit log, and returns 201', async () => {
+    it('creates category inside db.transaction, passes tx to recordAuditLog, and returns 201', async () => {
       mockRequireApiSession.mockResolvedValueOnce({ user: STAF_TU_USER });
       mockSelectWhereLimit([]);
-      const { values } = mockInsertReturning([
+      const { tx, values } = mockInsertReturning([
         { id: 'cat-new-1', name: 'Memo Pimpinan' },
       ]);
 
@@ -310,6 +324,8 @@ describe('Letter Categories & Document Types API Routes', () => {
       expect(await res.json()).toEqual({
         category: { id: 'cat-new-1', name: 'Memo Pimpinan' },
       });
+      expect(mockDbTransaction).toHaveBeenCalledTimes(1);
+      expect(mockDbInsert).not.toHaveBeenCalled();
       expect(values).toHaveBeenCalledWith({
         name: 'Memo Pimpinan',
         normalizedName: 'memo pimpinan',
@@ -320,8 +336,25 @@ describe('Letter Categories & Document Types API Routes', () => {
           action: 'LETTER_CATEGORY_CREATED',
           entityType: 'letter_category',
           entityId: 'cat-new-1',
+        }),
+        tx
+      );
+    });
+
+    it('returns 500 when recordAuditLog fails inside db.transaction so insert rolls back', async () => {
+      mockRequireApiSession.mockResolvedValueOnce({ user: STAF_TU_USER });
+      mockSelectWhereLimit([]);
+      mockInsertReturning([{ id: 'cat-new-2', name: 'Memo Audit Fail' }]);
+      mockRecordAuditLog.mockRejectedValueOnce(new Error('audit write failed'));
+
+      const res = await postLetterCategory(
+        makeJsonPostRequest('http://localhost:3000/api/letter-categories', {
+          name: 'Memo Audit Fail',
         })
       );
+
+      expect(res.status).toBe(500);
+      expect(mockDbTransaction).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -374,6 +407,7 @@ describe('Letter Categories & Document Types API Routes', () => {
 
       expect(res.status).toBe(403);
       expect(mockRequireApiSession).toHaveBeenCalledWith(['ADMIN', 'STAF_TU']);
+      expect(mockDbTransaction).not.toHaveBeenCalled();
       expect(mockDbInsert).not.toHaveBeenCalled();
     });
 
@@ -408,11 +442,11 @@ describe('Letter Categories & Document Types API Routes', () => {
       expect(mockRecordAuditLog).not.toHaveBeenCalled();
     });
 
-    it('assigns cycled badgeColor deterministically, logs audit, and returns 201', async () => {
+    it('assigns cycled badgeColor deterministically inside db.transaction, passes tx to recordAuditLog, and returns 201', async () => {
       mockRequireApiSession.mockResolvedValueOnce({ user: STAF_TU_USER });
       mockSelectWhereLimit([]);
       mockSelectCount(6);
-      const { values } = mockInsertReturning([
+      const { tx, values } = mockInsertReturning([
         { id: 'dt-new-1', name: 'Berita Acara', badgeColor: 'teal' },
       ]);
 
@@ -430,6 +464,8 @@ describe('Letter Categories & Document Types API Routes', () => {
           badgeColor: 'teal',
         },
       });
+      expect(mockDbTransaction).toHaveBeenCalledTimes(1);
+      expect(mockDbInsert).not.toHaveBeenCalled();
       expect(values).toHaveBeenCalledWith({
         name: 'Berita Acara',
         normalizedName: 'berita acara',
@@ -441,8 +477,28 @@ describe('Letter Categories & Document Types API Routes', () => {
           action: 'DOCUMENT_TYPE_CREATED',
           entityType: 'document_type',
           entityId: 'dt-new-1',
+        }),
+        tx
+      );
+    });
+
+    it('returns 500 when recordAuditLog fails inside document-type transaction', async () => {
+      mockRequireApiSession.mockResolvedValueOnce({ user: STAF_TU_USER });
+      mockSelectWhereLimit([]);
+      mockSelectCount(6);
+      mockInsertReturning([
+        { id: 'dt-new-fail', name: 'Berita Audit Fail', badgeColor: 'teal' },
+      ]);
+      mockRecordAuditLog.mockRejectedValueOnce(new Error('audit write failed'));
+
+      const res = await postDocumentType(
+        makeJsonPostRequest('http://localhost:3000/api/document-types', {
+          name: 'Berita Audit Fail',
         })
       );
+
+      expect(res.status).toBe(500);
+      expect(mockDbTransaction).toHaveBeenCalledTimes(1);
     });
 
     it('wraps badgeColor back to indigo when existingCount equals palette length', async () => {

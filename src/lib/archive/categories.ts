@@ -145,40 +145,43 @@ export async function createLetterCategory(
     throw new DuplicateLabelError('Kategori sudah ada');
   }
 
-  let created: { id: string; name: string } | undefined;
   try {
-    const rows = await db
-      .insert(letterCategories)
-      .values({
-        name,
-        normalizedName,
-      })
-      .returning({
-        id: letterCategories.id,
-        name: letterCategories.name,
-      });
-    created = rows[0];
+    return await db.transaction(async (tx) => {
+      const [created] = await tx
+        .insert(letterCategories)
+        .values({
+          name,
+          normalizedName,
+        })
+        .returning({
+          id: letterCategories.id,
+          name: letterCategories.name,
+        });
+
+      if (!created) {
+        throw new Error('Gagal membuat kategori surat');
+      }
+
+      await recordAuditLog(
+        {
+          actorUserId,
+          action: 'LETTER_CATEGORY_CREATED',
+          entityType: 'letter_category',
+          entityId: created.id,
+          metadata: {
+            name: created.name,
+            normalizedName,
+          },
+        },
+        tx
+      );
+
+      return created;
+    });
   } catch (error) {
     if (isUniqueViolationError(error)) {
       throw new DuplicateLabelError('Kategori sudah ada');
     }
     throw error;
   }
-
-  if (!created) {
-    throw new Error('Gagal membuat kategori surat');
-  }
-
-  await recordAuditLog({
-    actorUserId,
-    action: 'LETTER_CATEGORY_CREATED',
-    entityType: 'letter_category',
-    entityId: created.id,
-    metadata: {
-      name: created.name,
-      normalizedName,
-    },
-  });
-
-  return created;
 }
