@@ -1,0 +1,83 @@
+# Production stack for e-Arsip: postgres + web + scheduler (3 long-running services).
+#
+# Usage:
+#   cp .env.production.example .env.production   # fill in real values
+#   docker compose --env-file .env.production -f docker-compose.prod.yml up -d --build
+#
+# Deviations from the original plan (documented on purpose):
+#   * scheduler runs `node dist/workers/scheduler.mjs` (esbuild bundle created by
+#     `npm run build:workers`) instead of `npm run worker:scheduler`, because the
+#     standalone image ships neither tsx nor the TypeScript sources.
+#   * web applies DB migrations (`node dist/db/migrate.mjs`, drizzle-orm migrator)
+#     before starting the server. scheduler waits for web to be healthy, so it
+#     never races the migrations.
+
+x-app-env: &app-env
+  DATABASE_URL: postgresql://${POSTGRES_USER:?set POSTGRES_USER}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:?set POSTGRES_DB}
+  STORAGE_DRIVER: ${STORAGE_DRIVER:-gdrive}
+  LOCAL_STORAGE_DIR: /app/storage
+  ENCRYPTION_KEY: ${ENCRYPTION_KEY:?set ENCRYPTION_KEY (64 hex chars)}
+  GS_BINARY_PATH: /usr/bin/gs
+  GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+  GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+  GOOGLE_REDIRECT_URI: ${GOOGLE_REDIRECT_URI:?set GOOGLE_REDIRECT_URI}
+  APP_URL: ${APP_URL:?set APP_URL}
+  APP_TIMEZONE: ${APP_TIMEZONE:-Asia/Jakarta}
+  TZ: ${APP_TIMEZONE:-Asia/Jakarta}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes:
+      - earsip_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: earsip:prod
+    restart: unless-stopped
+    ports:
+      - '${WEB_PORT:-3000}:3000'
+    environment:
+      <<: *app-env
+    command: ['sh', '-c', 'node dist/db/migrate.mjs && node server.js']
+    volumes:
+      - earsip_storage:/app/storage
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ['CMD-SHELL', 'wget -q -O /dev/null http://127.0.0.1:3000/login || exit 1']
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  scheduler:
+    image: earsip:prod
+    restart: unless-stopped
+    environment:
+      <<: *app-env
+    command: ['node', 'dist/workers/scheduler.mjs']
+    volumes:
+      - earsip_storage:/app/storage
+    depends_on:
+      postgres:
+        condition: service_healthy
+      web:
+        condition: service_healthy
+
+volumes:
+  earsip_pgdata:
+  earsip_storage:
