@@ -1,7 +1,10 @@
-import { asc } from 'drizzle-orm';
-import { NextResponse } from 'next/server';
-import { db } from '@/db';
-import { departments } from '@/db/schema';
+import { NextResponse, type NextRequest } from 'next/server';
+import {
+  createDepartment,
+  createDepartmentSchema,
+  getAdminErrorInfo,
+  listDepartments,
+} from '@/lib/admin/users-departments';
 import { requireApiSession } from '@/lib/auth/rbac';
 
 export async function GET() {
@@ -11,19 +14,53 @@ export async function GET() {
   }
 
   try {
-    const rows = await db
-      .select({
-        id: departments.id,
-        name: departments.name,
-        picName: departments.picName,
-      })
-      .from(departments)
-      .orderBy(asc(departments.name));
-
-    return NextResponse.json({ departments: rows }, { status: 200 });
+    const departments = await listDepartments();
+    return NextResponse.json({ departments }, { status: 200 });
   } catch {
     return NextResponse.json(
       { error: 'Gagal memuat daftar bagian' },
+      { status: 500 }
+    );
+  }
+}
+
+export async function POST(request: NextRequest) {
+  const auth = await requireApiSession(['ADMIN']);
+  if ('response' in auth) {
+    return auth.response;
+  }
+
+  let rawBody: unknown;
+  try {
+    rawBody = await request.json();
+  } catch {
+    return NextResponse.json(
+      { error: 'Payload JSON tidak valid' },
+      { status: 400 }
+    );
+  }
+
+  const parsed = createDepartmentSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return NextResponse.json(
+      { error: parsed.error.issues[0]?.message ?? 'Data bagian tidak valid' },
+      { status: 400 }
+    );
+  }
+
+  try {
+    const department = await createDepartment(parsed.data, auth.user.id);
+    return NextResponse.json({ department }, { status: 201 });
+  } catch (error) {
+    const mapped = getAdminErrorInfo(error);
+    if (mapped) {
+      return NextResponse.json(
+        { error: mapped.message },
+        { status: mapped.status }
+      );
+    }
+    return NextResponse.json(
+      { error: 'Gagal menambahkan bagian' },
       { status: 500 }
     );
   }

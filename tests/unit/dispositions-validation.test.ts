@@ -1714,18 +1714,28 @@ describe('Dispositions & Notifications Routes + Services', () => {
       mockRequireApiSession.mockResolvedValueOnce({ user: BAGIAN_USER });
       mockDbSelect.mockReturnValueOnce({
         from: vi.fn().mockReturnValue({
-          orderBy: vi.fn().mockResolvedValue([
-            {
-              id: DEPT_KEPEGAWAIAN_ID,
-              name: 'Bagian Kepegawaian',
-              picName: 'Siti Rahma',
-            },
-            {
-              id: DEPT_KEUANGAN_ID,
-              name: 'Bagian Keuangan',
-              picName: 'Dedi Pratama',
-            },
-          ]),
+          leftJoin: vi.fn().mockReturnValue({
+            leftJoin: vi.fn().mockReturnValue({
+              groupBy: vi.fn().mockReturnValue({
+                orderBy: vi.fn().mockResolvedValue([
+                  {
+                    id: DEPT_KEPEGAWAIAN_ID,
+                    name: 'Bagian Kepegawaian',
+                    picName: 'Siti Rahma',
+                    userCount: 1,
+                    dispositionCount: 2,
+                  },
+                  {
+                    id: DEPT_KEUANGAN_ID,
+                    name: 'Bagian Keuangan',
+                    picName: 'Dedi Pratama',
+                    userCount: 0,
+                    dispositionCount: 0,
+                  },
+                ]),
+              }),
+            }),
+          }),
         }),
       });
 
@@ -1737,11 +1747,15 @@ describe('Dispositions & Notifications Routes + Services', () => {
             id: DEPT_KEPEGAWAIAN_ID,
             name: 'Bagian Kepegawaian',
             picName: 'Siti Rahma',
+            userCount: 1,
+            dispositionCount: 2,
           },
           {
             id: DEPT_KEUANGAN_ID,
             name: 'Bagian Keuangan',
             picName: 'Dedi Pratama',
+            userCount: 0,
+            dispositionCount: 0,
           },
         ],
       });
