@@ -160,6 +160,7 @@ describe('letters validation & disposition status', () => {
     expect(computeAggregatedDispositionStatus(['SELESAI', 'SELESAI'])).toBe('SELESAI');
     expect(computeAggregatedDispositionStatus(['DIPROSES', 'SELESAI'])).toBe('DIPROSES');
     expect(computeAggregatedDispositionStatus(['BELUM_DIBACA', 'SELESAI'])).toBe('BELUM_DIBACA');
+    expect(computeAggregatedDispositionStatus(['BELUM_DIBACA', 'DIPROSES'])).toBe('BELUM_DIBACA');
   });
 });
 
@@ -722,6 +723,24 @@ describe('Letters & Export API Routes', () => {
       try {
         const setCalls: Array<Record<string, unknown>> = [];
 
+        const forLock = vi.fn().mockResolvedValue([
+          {
+            id: LETTER_ID,
+            letterType: 'MASUK',
+            letterNumber: '112/SM/XII/2026',
+            title: 'Judul Lama',
+            categoryId: CATEGORY_ID,
+            senderOrRecipient: 'Sekda',
+            letterDate: '2026-12-15',
+            recordedAt: originalRecordedAt,
+            notes: null,
+            fileAssetId: FILE_ASSET_ID,
+            createdBy: STAF_TU_USER.id,
+            updatedAt: originalRecordedAt,
+            deletedAt: null,
+          },
+        ]);
+
         const txUpdate = vi
           .fn()
           // 1: attach new PENDING fileAssetId
@@ -735,16 +754,7 @@ describe('Letters & Export API Routes', () => {
               };
             },
           }))
-          // 2: mark old fileAssetId ORPHANED
-          .mockImplementationOnce(() => ({
-            set: (val: Record<string, unknown>) => {
-              setCalls.push(val);
-              return {
-                where: vi.fn().mockResolvedValue(undefined),
-              };
-            },
-          }))
-          // 3: update letters row
+          // 2: update letters row with CAS guard
           .mockImplementationOnce(() => ({
             set: (val: Record<string, unknown>) => {
               setCalls.push(val);
@@ -754,31 +764,26 @@ describe('Letters & Export API Routes', () => {
                 }),
               };
             },
+          }))
+          // 3: mark old fileAssetId ORPHANED after letter update succeeds
+          .mockImplementationOnce(() => ({
+            set: (val: Record<string, unknown>) => {
+              setCalls.push(val);
+              return {
+                where: vi.fn().mockResolvedValue(undefined),
+              };
+            },
           }));
 
         const txSelect = vi
           .fn()
-          // 1: existing letter lookup
+          // 1: existing letter lookup (FOR UPDATE)
           .mockReturnValueOnce({
             from: vi.fn().mockReturnValue({
               where: vi.fn().mockReturnValue({
-                limit: vi.fn().mockResolvedValue([
-                  {
-                    id: LETTER_ID,
-                    letterType: 'MASUK',
-                    letterNumber: '112/SM/XII/2026',
-                    title: 'Judul Lama',
-                    categoryId: CATEGORY_ID,
-                    senderOrRecipient: 'Sekda',
-                    letterDate: '2026-12-15',
-                    recordedAt: originalRecordedAt,
-                    notes: null,
-                    fileAssetId: FILE_ASSET_ID,
-                    createdBy: STAF_TU_USER.id,
-                    updatedAt: originalRecordedAt,
-                    deletedAt: null,
-                  },
-                ]),
+                limit: vi.fn().mockReturnValue({
+                  for: forLock,
+                }),
               }),
             }),
           })
@@ -849,17 +854,18 @@ describe('Letters & Export API Routes', () => {
         );
 
         expect(res.status).toBe(200);
+        expect(forLock).toHaveBeenCalledWith('update');
         const body = await res.json();
         expect(body.letter.recordedAt).toBe(originalRecordedAt.toISOString());
         expect(setCalls[0]).toEqual({ status: 'ATTACHED' });
-        expect(setCalls[1]).toEqual({ status: 'ORPHANED' });
-        expect(setCalls[2]).toEqual({
+        expect(setCalls[1]).toEqual({
           title: 'Judul Baru',
           categoryId: CATEGORY_ID_2,
           fileAssetId: FILE_ASSET_ID_2,
           updatedAt,
         });
-        expect('recordedAt' in setCalls[2]).toBe(false);
+        expect('recordedAt' in setCalls[1]).toBe(false);
+        expect(setCalls[2]).toEqual({ status: 'ORPHANED' });
         expect(mockRecordAuditLog).toHaveBeenCalledWith(
           expect.objectContaining({
             actorUserId: STAF_TU_USER.id,
@@ -944,12 +950,14 @@ describe('Letters & Export API Routes', () => {
             .mockReturnValueOnce({
               from: vi.fn().mockReturnValue({
                 where: vi.fn().mockReturnValue({
-                  limit: vi.fn().mockResolvedValue([
-                    {
-                      id: LETTER_ID,
-                      fileAssetId: FILE_ASSET_ID,
-                    },
-                  ]),
+                  limit: vi.fn().mockReturnValue({
+                    for: vi.fn().mockResolvedValue([
+                      {
+                        id: LETTER_ID,
+                        fileAssetId: FILE_ASSET_ID,
+                      },
+                    ]),
+                  }),
                 }),
               }),
             })
@@ -992,12 +1000,14 @@ describe('Letters & Export API Routes', () => {
         .mockReturnValueOnce({
           from: vi.fn().mockReturnValue({
             where: vi.fn().mockReturnValue({
-              limit: vi.fn().mockResolvedValue([
-                {
-                  id: LETTER_ID,
-                  fileAssetId: FILE_ASSET_ID,
-                },
-              ]),
+              limit: vi.fn().mockReturnValue({
+                for: vi.fn().mockResolvedValue([
+                  {
+                    id: LETTER_ID,
+                    fileAssetId: FILE_ASSET_ID,
+                  },
+                ]),
+              }),
             }),
           }),
         })
@@ -1057,6 +1067,83 @@ describe('Letters & Export API Routes', () => {
       );
       expect(sameFileRes.status).toBe(200);
       expect(txUpdateSame).toHaveBeenCalledTimes(1);
+    });
+
+    it('returns 409 and avoids orphaning old asset when concurrent PATCH changes fileAssetId before update', async () => {
+      mockRequireApiSession.mockResolvedValueOnce({ user: STAF_TU_USER });
+
+      const txUpdateConcurrent = vi
+        .fn()
+        // 1: attach new PENDING fileAssetId succeeds
+        .mockReturnValueOnce({
+          set: vi.fn().mockReturnValue({
+            where: vi.fn().mockReturnValue({
+              returning: vi.fn().mockResolvedValue([
+                {
+                  id: FILE_ASSET_ID_2,
+                  originalFilename: 'baru.pdf',
+                  mimeType: 'application/pdf',
+                  originalSizeBytes: 1000,
+                  storedSizeBytes: 800,
+                  isCompressed: true,
+                },
+              ]),
+            }),
+          }),
+        })
+        // 2: guarded UPDATE letters returns [] because file_asset_id changed concurrently
+        .mockReturnValueOnce({
+          set: vi.fn().mockReturnValue({
+            where: vi.fn().mockReturnValue({
+              returning: vi.fn().mockResolvedValue([]),
+            }),
+          }),
+        });
+
+      const txSelectConcurrent = vi
+        .fn()
+        // 1: initial locked read
+        .mockReturnValueOnce({
+          from: vi.fn().mockReturnValue({
+            where: vi.fn().mockReturnValue({
+              limit: vi.fn().mockReturnValue({
+                for: vi.fn().mockResolvedValue([
+                  {
+                    id: LETTER_ID,
+                    fileAssetId: FILE_ASSET_ID,
+                  },
+                ]),
+              }),
+            }),
+          }),
+        })
+        // 2: check if non-deleted letter still exists after CAS miss
+        .mockReturnValueOnce({
+          from: vi.fn().mockReturnValue({
+            where: vi.fn().mockReturnValue({
+              limit: vi.fn().mockResolvedValue([{ id: LETTER_ID }]),
+            }),
+          }),
+        });
+
+      mockDbTransaction.mockImplementationOnce(async (cb) =>
+        cb({ select: txSelectConcurrent, update: txUpdateConcurrent })
+      );
+
+      const res = await patchLetterRoute(
+        makeJsonRequest(`http://localhost:3000/api/letters/${LETTER_ID}`, 'PATCH', {
+          fileAssetId: FILE_ASSET_ID_2,
+        }),
+        { params: Promise.resolve({ id: LETTER_ID }) }
+      );
+
+      expect(res.status).toBe(409);
+      expect(await res.json()).toEqual({
+        error:
+          'Lampiran surat telah diubah oleh permintaan lain, silakan muat ulang',
+      });
+      expect(txUpdateConcurrent).toHaveBeenCalledTimes(2);
+      expect(mockRecordAuditLog).not.toHaveBeenCalled();
     });
   });
 

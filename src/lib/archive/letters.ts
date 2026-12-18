@@ -224,6 +224,18 @@ export class FileAssetAlreadyAttachedError extends Error {
 }
 
 /**
+ * Error thrown when an update conflicts with a concurrent modification on the same letter.
+ */
+export class LetterConflictError extends Error {
+  constructor(
+    message: string = 'Lampiran surat telah diubah oleh permintaan lain, silakan muat ulang'
+  ) {
+    super(message);
+    this.name = 'LetterConflictError';
+  }
+}
+
+/**
  * Maps domain letter errors to HTTP status codes and client-safe error messages.
  */
 export function getLetterErrorInfo(
@@ -241,7 +253,10 @@ export function getLetterErrorInfo(
   ) {
     return { status: 404, message: error.message };
   }
-  if (error instanceof FileAssetAlreadyAttachedError) {
+  if (
+    error instanceof FileAssetAlreadyAttachedError ||
+    error instanceof LetterConflictError
+  ) {
     return { status: 409, message: error.message };
   }
   return null;
@@ -259,10 +274,10 @@ export function computeAggregatedDispositionStatus(
   if (statuses.every((status) => status === 'SELESAI')) {
     return 'SELESAI';
   }
-  if (statuses.some((status) => status === 'DIPROSES')) {
-    return 'DIPROSES';
+  if (statuses.some((status) => status === 'BELUM_DIBACA')) {
+    return 'BELUM_DIBACA';
   }
-  return 'BELUM_DIBACA';
+  return 'DIPROSES';
 }
 
 /**
@@ -893,7 +908,8 @@ export async function updateLetter(
       .select()
       .from(letters)
       .where(and(eq(letters.id, id), isNull(letters.deletedAt)))
-      .limit(1);
+      .limit(1)
+      .for('update');
 
     if (!existing) {
       throw new LetterNotFoundError();
@@ -915,10 +931,6 @@ export async function updateLetter(
 
     if (replacingFile && data.fileAssetId) {
       await attachPendingFileAsset(tx, data.fileAssetId);
-      await tx
-        .update(fileAssets)
-        .set({ status: 'ORPHANED' })
-        .where(eq(fileAssets.id, existing.fileAssetId));
     }
 
     const updateValues: Partial<typeof letters.$inferInsert> = {
@@ -937,14 +949,36 @@ export async function updateLetter(
       updateValues.fileAssetId = data.fileAssetId;
     }
 
+    const updateWhereConditions = [eq(letters.id, id), isNull(letters.deletedAt)];
+    if (replacingFile) {
+      updateWhereConditions.push(eq(letters.fileAssetId, existing.fileAssetId));
+    }
+
     const [updated] = await tx
       .update(letters)
       .set(updateValues)
-      .where(and(eq(letters.id, id), isNull(letters.deletedAt)))
+      .where(and(...updateWhereConditions))
       .returning({ id: letters.id });
 
     if (!updated) {
+      if (replacingFile) {
+        const [stillExists] = await tx
+          .select({ id: letters.id })
+          .from(letters)
+          .where(and(eq(letters.id, id), isNull(letters.deletedAt)))
+          .limit(1);
+        if (stillExists) {
+          throw new LetterConflictError();
+        }
+      }
       throw new LetterNotFoundError();
+    }
+
+    if (replacingFile) {
+      await tx
+        .update(fileAssets)
+        .set({ status: 'ORPHANED' })
+        .where(eq(fileAssets.id, existing.fileAssetId));
     }
 
     await recordAuditLog(
