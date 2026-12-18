@@ -10,6 +10,8 @@ import {
 } from '@/lib/backup/restore-flow';
 import { isValidUuid } from '@/lib/upload/file-route-helpers';
 
+export const maxDuration = 300;
+
 export async function POST(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> }

@@ -1,3 +1,4 @@
+import { toJakartaMonthFolder } from '@/lib/time/jakarta';
 import { del } from '@vercel/blob';
 import { eq } from 'drizzle-orm';
 import { db } from '@/db';
@@ -53,11 +54,9 @@ function fail(status: number, error: string, code: string): IngestResult {
   return { ok: false, status, error, code };
 }
 
-function getCurrentMonthSubfolder(): string {
-  const now = new Date();
-  const year = now.getFullYear();
-  const month = String(now.getMonth() + 1).padStart(2, '0');
-  return `${year}/${month}`;
+/** Month folder in the app timezone (the server runs in UTC on Vercel). */
+export function getCurrentMonthSubfolder(now: Date = new Date()): string {
+  return toJakartaMonthFolder(now);
 }
 
 /**

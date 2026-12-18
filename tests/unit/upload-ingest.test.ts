@@ -29,7 +29,7 @@ vi.mock('@/db', async () => {
 import { db } from '@/db';
 import { POST as uploadPost } from '@/app/api/uploads/route';
 import { POST as tokenPost } from '@/app/api/uploads/blob-token/route';
-import { isAllowedBlobUrl } from '@/lib/upload/ingest';
+import { getCurrentMonthSubfolder, isAllowedBlobUrl } from '@/lib/upload/ingest';
 
 const PDF = Buffer.from('%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF');
 const STORE = 'abc123';
@@ -309,5 +309,12 @@ describe('POST /api/uploads/blob-token', () => {
     process.env.UPLOAD_TRANSPORT = 'multipart';
     expect((await tokenPost(tokenReq())).status).toBe(400);
     expect(mockHandleUpload).not.toHaveBeenCalled();
+  });
+});
+
+describe('getCurrentMonthSubfolder', () => {
+  it('buckets uploads by Jakarta month (00:30 WIB on the 1st is the new month)', () => {
+    expect(getCurrentMonthSubfolder(new Date('2026-12-31T17:30:00Z'))).toBe('2027/01');
+    expect(getCurrentMonthSubfolder(new Date('2026-12-18T03:00:00Z'))).toBe('2026/12');
   });
 });

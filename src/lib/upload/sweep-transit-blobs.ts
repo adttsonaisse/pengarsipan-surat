@@ -25,8 +25,16 @@ export async function sweepTransitBlobs(
         .filter((blob) => new Date(blob.uploadedAt).getTime() < cutoff)
         .map((blob) => blob.url);
       if (stale.length > 0) {
-        await del(stale);
-        swept += stale.length;
+        // A failing delete must not stop pagination; the next run retries these blobs.
+        try {
+          await del(stale);
+          swept += stale.length;
+        } catch (error) {
+          console.error(
+            '[cleanup] transit blob delete failed',
+            error instanceof Error ? error.message : 'unknown error'
+          );
+        }
       }
       cursor = page.hasMore ? page.cursor : undefined;
     } while (cursor);

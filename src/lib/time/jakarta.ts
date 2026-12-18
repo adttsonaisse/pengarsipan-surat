@@ -78,3 +78,8 @@ export function toJakartaDateString(d: Date, tz?: string): string {
     day: '2-digit',
   }).format(d);
 }
+
+/** Storage month folder (`YYYY/MM`) of instant `d` in `tz` (default `APP_TIMEZONE` or `Asia/Jakarta`). */
+export function toJakartaMonthFolder(d: Date, tz?: string): string {
+  return toJakartaDateString(d, tz).slice(0, 7).replace('-', '/');
+}

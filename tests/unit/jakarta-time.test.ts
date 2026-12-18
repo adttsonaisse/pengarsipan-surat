@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { jakartaDayRangeUtc, toJakartaDateString } from '@/lib/time/jakarta';
+import { jakartaDayRangeUtc, toJakartaDateString, toJakartaMonthFolder } from '@/lib/time/jakarta';
 
 describe('jakartaDayRangeUtc', () => {
   it('maps a Jakarta calendar day to a half-open UTC range', () => {
@@ -42,5 +42,13 @@ describe('toJakartaDateString', () => {
   it('returns the Jakarta calendar date of an instant', () => {
     expect(toJakartaDateString(new Date('2026-12-17T17:30:00Z'))).toBe('2026-12-18');
     expect(toJakartaDateString(new Date('2026-12-17T16:59:59Z'))).toBe('2026-12-17');
+  });
+});
+
+describe('toJakartaMonthFolder', () => {
+  it('uses the Jakarta month, not the server-local (UTC) one', () => {
+    // 00:30 WIB on 1 Jan 2027 is still 31 Dec 2026 in UTC.
+    expect(toJakartaMonthFolder(new Date('2026-12-31T17:30:00Z'))).toBe('2027/01');
+    expect(toJakartaMonthFolder(new Date('2026-12-31T16:59:59Z'))).toBe('2026/12');
   });
 });

@@ -49,6 +49,19 @@ describe('sweepTransitBlobs', () => {
     expect(mockDel).toHaveBeenCalledWith(['old2']);
   });
 
+  it('keeps paginating when a delete fails', async () => {
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+    mockList
+      .mockResolvedValueOnce({ blobs: [blob('old1', 180)], hasMore: true, cursor: 'c1' })
+      .mockResolvedValueOnce({ blobs: [blob('old2', 180)], hasMore: false });
+    mockDel.mockRejectedValueOnce(new Error('del failed'));
+    expect(await sweepTransitBlobs(NOW)).toEqual({ blobsSwept: 1 });
+    expect(mockList).toHaveBeenCalledTimes(2);
+    expect(mockDel).toHaveBeenCalledWith(['old2']);
+    expect(err).toHaveBeenCalled();
+    err.mockRestore();
+  });
+
   it('logs and returns what it swept when the store errors', async () => {
     const err = vi.spyOn(console, 'error').mockImplementation(() => {});
     mockList.mockRejectedValue(new Error('down'));

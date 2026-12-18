@@ -123,12 +123,40 @@ describe('GET /api/cron/cleanup-orphans', () => {
     expect(cleanup).toHaveBeenCalledWith(24);
   });
 
-  it('generic 500 on failure', async () => {
+  it('generic 500 only when both steps fail', async () => {
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
     cleanup.mockRejectedValue(new Error('boom-detail'));
+    blobSweep.mockRejectedValue(new Error('blob-boom'));
     const res = await cleanupGET(req('Bearer topsecret'));
     expect(res.status).toBe(500);
     expect(JSON.stringify(await res.json())).not.toContain('boom-detail');
+    spy.mockRestore();
+  });
+
+  it('still sweeps blobs when orphan cleanup throws (200 with per-step error flag)', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    cleanup.mockRejectedValue(new Error('boom-detail'));
+    const res = await cleanupGET(req('Bearer topsecret'));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      deletedCount: 0,
+      blobsSwept: 4,
+      errors: ['orphan-cleanup'],
+    });
+    expect(blobSweep).toHaveBeenCalled();
+    spy.mockRestore();
+  });
+
+  it('still cleans orphans when the blob sweep throws', async () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    blobSweep.mockRejectedValue(new Error('blob-boom'));
+    const res = await cleanupGET(req('Bearer topsecret'));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      deletedCount: 3,
+      blobsSwept: 0,
+      errors: ['blob-sweep'],
+    });
     spy.mockRestore();
   });
 });
