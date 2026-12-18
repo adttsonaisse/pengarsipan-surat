@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { getPool } from '@/db';
 import { runAutoBackupTick } from '@/lib/backup/auto-backup-tick';
+import { sweepStaleBackupJobs } from '@/lib/backup/stale-jobs';
 import { getAppTimezone } from '@/lib/backup/schedule-matcher';
 import { cleanupOrphanedUploads } from '@/lib/upload/cleanup-orphans';
 
@@ -33,18 +34,33 @@ function loadEnvIfNeeded(): void {
   }
 }
 
-function main(): void {
+async function main(): Promise<void> {
   loadEnvIfNeeded();
   const timezone = getAppTimezone();
   let tickRunning = false;
+  let inFlightTick: Promise<unknown> | null = null;
+
+  try {
+    const swept = await sweepStaleBackupJobs();
+    if (swept > 0) {
+      console.log(`[scheduler] marked ${swept} stale backup job(s) as failed`);
+    }
+  } catch (error) {
+    console.error(
+      '[scheduler] stale backup sweep failed',
+      error instanceof Error ? error.message : error
+    );
+  }
 
   const backupTask: ScheduledTask = cron.schedule('* * * * *', async () => {
     if (tickRunning) {
       return;
     }
     tickRunning = true;
+    const tick = runAutoBackupTick(new Date());
+    inFlightTick = tick.catch(() => undefined);
     try {
-      const started = await runAutoBackupTick(new Date());
+      const started = await tick;
       if (started) {
         console.log('[scheduler] automatic backup finished');
       }
@@ -84,6 +100,13 @@ function main(): void {
     try {
       await backupTask.stop();
       await cleanupTask.stop();
+      if (tickRunning && inFlightTick) {
+        console.log('[scheduler] waiting up to 30s for in-flight backup');
+        await Promise.race([
+          inFlightTick,
+          new Promise((resolve) => setTimeout(resolve, 30_000)),
+        ]);
+      }
       await getPool().end();
     } catch (error) {
       console.error(
@@ -97,4 +120,7 @@ function main(): void {
   process.on('SIGTERM', () => void shutdown('SIGTERM'));
 }
 
-main();
+main().catch((error: unknown) => {
+  console.error('[scheduler] fatal', error instanceof Error ? error.message : error);
+  process.exit(1);
+});

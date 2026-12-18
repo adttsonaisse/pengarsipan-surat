@@ -10,7 +10,7 @@ Akun uji (peran): `ADMIN`, `STAF_TU`, `PIMPINAN`, `BAGIAN`. Peran pada tabel ada
 
 ### 1.1 Deploy dengan Docker Compose
 
-Prasyarat: Docker Engine + Docker Compose v2, akses internet untuk Google Drive, domain/URL yang dapat diakses pengguna UAT.
+Prasyarat: Docker Engine + Docker Compose v2, akses internet untuk Google Drive, domain/URL **HTTPS** yang dapat diakses pengguna UAT. **HTTPS wajib:** cookie sesi bersifat `Secure` di produksi, sehingga login gagal lewat HTTP biasa (kecuali `http://localhost`). Pasang reverse proxy TLS (nginx/Caddy/Traefik) di depan `web:3000`; port `web` hanya dipublikasikan ke `127.0.0.1` (proxy berjalan di host yang sama).
 
 ```bash
 cp .env.production.example .env.production      # isi semua nilai (lihat 1.2)
@@ -18,33 +18,40 @@ docker compose --env-file .env.production -f docker-compose.prod.yml up -d --bui
 docker compose --env-file .env.production -f docker-compose.prod.yml ps
 ```
 
-Stack terdiri dari 3 layanan: `postgres` (PostgreSQL 16, volume `earsip_pgdata`), `web` (Next.js standalone, port `WEB_PORT`, default 3000) dan `scheduler` (backup otomatis + pembersihan upload yatim). Layanan `web` menjalankan migrasi database (`node dist/db/migrate.mjs`) sebelum server menyala; `scheduler` baru menyala setelah `web` sehat sehingga tidak berpacu dengan migrasi.
+Stack terdiri dari 3 layanan: `postgres` (PostgreSQL 16, volume `earsip_pgdata`), `web` (Next.js standalone, port loopback `127.0.0.1:WEB_PORT`, default 3000) dan `scheduler` (backup otomatis + pembersihan upload yatim). Layanan `web` menjalankan migrasi database (`node dist/db/migrate.mjs`) sebelum server menyala; `scheduler` baru menyala setelah `web` sehat sehingga tidak berpacu dengan migrasi.
 
-Verifikasi cepat: `curl -I http://<host>:3000/login` → `200` dengan header `X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy`; `docker compose ... logs scheduler` memuat `[scheduler] started (timezone Asia/Jakarta)`.
+Verifikasi cepat: `curl -I https://<domain>/login` (atau `curl -I http://127.0.0.1:3000/login` dari host) → `200` dengan header `X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy`; `docker compose ... logs scheduler` memuat `[scheduler] started (timezone Asia/Jakarta)`.
 
 ### 1.2 Variabel lingkungan (`.env.production`)
 
 | Variabel | Wajib | Keterangan |
 |---|---|---|
 | `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` | Ya | Kredensial PostgreSQL; `DATABASE_URL` dirakit otomatis oleh compose. |
-| `APP_URL` | Ya | URL publik aplikasi (tanpa `/` di akhir). |
+| `APP_URL` | Ya | URL publik **HTTPS** aplikasi (tanpa `/` di akhir). |
 | `ENCRYPTION_KEY` | Ya | 64 karakter hex (`openssl rand -hex 32`). Mengenkripsi token OAuth Google; jangan diganti setelah Drive terhubung. |
 | `STORAGE_DRIVER` | Ya | `gdrive` (produksi) atau `local` (volume `earsip_storage`). |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Jika `gdrive` | Kredensial OAuth dari Google Cloud Console. |
 | `GOOGLE_REDIRECT_URI` | Ya | Harus sama persis dengan Authorized redirect URI, mis. `https://<host>/api/integrations/gdrive/callback`. |
 | `APP_TIMEZONE` | Tidak | Zona waktu scheduler/jam backup (default `Asia/Jakarta`). |
-| `WEB_PORT` | Tidak | Port host untuk `web` (default 3000). |
+| `WEB_PORT` | Tidak | Port loopback host (`127.0.0.1`) untuk `web` (default 3000); arahkan reverse proxy TLS ke sini. |
 
 Yang sudah ditetapkan di image/compose: `GS_BINARY_PATH=/usr/bin/gs`, `LOCAL_STORAGE_DIR=/app/storage`, `TZ=Asia/Jakarta`, `pg_dump`/`pg_restore` versi 16 tersedia di `PATH`. Jangan commit `.env.production`.
 
 ### 1.3 Akun admin pertama
 
-Skrip `npm run db:seed` **tidak dapat dijalankan di image produksi** (butuh `tsx` + sumber TypeScript) dan akun bawaannya memakai kata sandi default `Password123!` yang tidak boleh dipakai di produksi. **Open item:** belum ada mekanisme bootstrap admin produksi bawaan. Opsi untuk tim deploy:
+Image produksi tidak berisi `tsx`/sumber TypeScript, dan akun contoh dari `npm run db:seed` (kata sandi `Password123!`) **tidak boleh** dipakai di produksi. Gunakan skrip bootstrap (idempoten) yang ikut dibundel di image: mengisi data master (bagian, kategori surat, jenis dokumen), baris default `system_settings` (termasuk backup otomatis harian 02:00), dan **satu** akun `ADMIN` dari variabel lingkungan.
 
-1. Jalankan seed dari mesin pengembang/CI terhadap database produksi (`DATABASE_URL=... npm run db:seed`), **segera ganti semua kata sandi** (atau nonaktifkan akun contoh) setelah login pertama; atau
-2. Sisipkan satu baris admin langsung ke tabel `users` (`bcrypt` cost 10, `role = 'ADMIN'`) lalu buat akun lain dari menu Pengaturan → Pengguna & Bagian.
+```bash
+docker compose --env-file .env.production -f docker-compose.prod.yml run --rm \
+  -e BOOTSTRAP_ADMIN_EMAIL=admin@instansi.go.id \
+  -e BOOTSTRAP_ADMIN_PASSWORD='<minimal 12 karakter>' \
+  -e BOOTSTRAP_ADMIN_NAME='Nama Admin' \
+  web node dist/db/bootstrap.mjs
+```
 
-Data master (kategori surat, jenis dokumen, bagian, `system_settings`) hanya terisi lewat seed; pastikan tersedia sebelum UAT.
+- `BOOTSTRAP_ADMIN_EMAIL` dan `BOOTSTRAP_ADMIN_PASSWORD` (minimal 12 karakter) wajib; `BOOTSTRAP_ADMIN_NAME` opsional.
+- Jalankan setelah `web` pernah menyala sekali (migrasi database sudah diterapkan). Aman dijalankan ulang: data master memakai `ON CONFLICT DO NOTHING`, dan jika email admin sudah ada, akun tersebut tidak diubah (kata sandi tidak ditimpa).
+- Jangan simpan `BOOTSTRAP_*` di `.env.production`; ganti/hapus riwayat shell setelah selesai. Buat akun pengguna lain dari menu Pengaturan → Pengguna & Bagian.
 
 ### 1.4 Prasyarat data uji
 
