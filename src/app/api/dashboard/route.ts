@@ -9,7 +9,7 @@ export async function GET() {
   }
 
   try {
-    const summary = await getDashboardSummary();
+    const summary = await getDashboardSummary(auth.user);
     return NextResponse.json(summary, { status: 200 });
   } catch {
     return NextResponse.json(

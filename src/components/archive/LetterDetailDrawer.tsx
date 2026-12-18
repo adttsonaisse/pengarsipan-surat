@@ -3,11 +3,11 @@
 import { useEffect, useState } from 'react';
 import {
   AlertCircle,
+  CheckCircle2,
   Download,
   ExternalLink,
   FileImage,
   FileText,
-  Info,
   Loader2,
   Pencil,
   RotateCw,
@@ -21,6 +21,7 @@ import type {
   LetterFileAssetSummary,
 } from '@/lib/archive/letters';
 import { canAccess } from '@/lib/auth/permissions';
+import { DispositionModal } from '@/components/dispositions/DispositionModal';
 import {
   formatFileRatio,
   formatLetterDateId,
@@ -36,6 +37,7 @@ export type LetterDetailDrawerProps = {
   onEdit?: (letter: LetterDetail) => void;
   onDeleted?: (letterId: string) => void;
   onOpenDisposition?: (letter: LetterDetail) => void;
+  onDispositionSent?: () => void;
   userRole?: UserRole;
 };
 
@@ -183,6 +185,7 @@ function LetterDetailDrawerBody({
   onEdit,
   onDeleted,
   onOpenDisposition,
+  onDispositionSent,
   userRole,
 }: Omit<LetterDetailDrawerProps, 'open' | 'letterId'> & { letterId: string }) {
   const [detailState, setDetailState] = useState<DetailFetchState>({
@@ -197,7 +200,8 @@ function LetterDetailDrawerBody({
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
-  const [dispositionNotice, setDispositionNotice] = useState(false);
+  const [dispositionModalOpen, setDispositionModalOpen] = useState(false);
+  const [dispositionSentBanner, setDispositionSentBanner] = useState(false);
 
   const effectiveRole = userRole ?? resolvedRole;
 
@@ -274,6 +278,9 @@ function LetterDetailDrawerBody({
       if (event.key !== 'Escape') {
         return;
       }
+      if (dispositionModalOpen) {
+        return;
+      }
       event.preventDefault();
       if (confirmDeleteOpen) {
         if (!isDeleting) {
@@ -288,7 +295,7 @@ function LetterDetailDrawerBody({
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [confirmDeleteOpen, isDeleting, onClose]);
+  }, [confirmDeleteOpen, dispositionModalOpen, isDeleting, onClose]);
 
   async function handleConfirmDelete() {
     if (detailState.status !== 'ready' || isDeleting) {
@@ -587,22 +594,25 @@ function LetterDetailDrawerBody({
                   </div>
                 )}
 
-                {dispositionNotice && (
+                {dispositionSentBanner && (
                   <div
                     role="status"
-                    className="flex items-center justify-between gap-2 rounded-xl border border-[#c7d2fe] bg-[#eef2ff] px-3.5 py-2.5 text-xs font-medium text-[#4338ca]"
+                    className="flex items-center justify-between gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-medium text-emerald-800"
                   >
                     <div className="flex items-center gap-2">
-                      <Info className="h-4 w-4 shrink-0" aria-hidden="true" />
+                      <CheckCircle2
+                        className="h-4 w-4 shrink-0 text-emerald-600"
+                        aria-hidden="true"
+                      />
                       <span>
-                        Modal kirim disposisi akan tersedia pada modul Disposisi.
+                        Disposisi berhasil dikirim dan notifikasi telah diteruskan ke bagian penerima.
                       </span>
                     </div>
                     <button
                       type="button"
-                      onClick={() => setDispositionNotice(false)}
+                      onClick={() => setDispositionSentBanner(false)}
                       aria-label="Tutup pemberitahuan disposisi"
-                      className="cursor-pointer rounded p-0.5 text-[#4338ca] hover:bg-white/60"
+                      className="cursor-pointer rounded p-0.5 text-emerald-700 hover:bg-white/60"
                     >
                       <X className="h-3.5 w-3.5" aria-hidden="true" />
                     </button>
@@ -641,7 +651,8 @@ function LetterDetailDrawerBody({
                     if (onOpenDisposition) {
                       onOpenDisposition(letter);
                     } else {
-                      setDispositionNotice(true);
+                      setDispositionSentBanner(false);
+                      setDispositionModalOpen(true);
                     }
                   }}
                   className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-[#4f46e5] px-4 py-2 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-[#4338ca] focus-visible:ring-2 focus-visible:ring-[#4f46e5] focus-visible:ring-offset-2 focus-visible:outline-none"
@@ -724,6 +735,24 @@ function LetterDetailDrawerBody({
           </div>
         </div>
       )}
+      <DispositionModal
+        open={dispositionModalOpen && letter !== null}
+        letter={
+          letter
+            ? {
+                id: letter.id,
+                letterNumber: letter.letterNumber,
+                title: letter.title,
+              }
+            : null
+        }
+        onClose={() => setDispositionModalOpen(false)}
+        onSent={() => {
+          setDispositionSentBanner(true);
+          setDetailReloadToken((n) => n + 1);
+          onDispositionSent?.();
+        }}
+      />
     </>
   );
 }
@@ -739,6 +768,7 @@ export function LetterDetailDrawer({
   onEdit,
   onDeleted,
   onOpenDisposition,
+  onDispositionSent,
   userRole,
 }: LetterDetailDrawerProps) {
   if (!open || !letterId) {
@@ -753,6 +783,7 @@ export function LetterDetailDrawer({
       onEdit={onEdit}
       onDeleted={onDeleted}
       onOpenDisposition={onOpenDisposition}
+      onDispositionSent={onDispositionSent}
       userRole={userRole}
     />
   );

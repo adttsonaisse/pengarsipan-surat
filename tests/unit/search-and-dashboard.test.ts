@@ -24,6 +24,7 @@ import {
   getIndonesianGreeting,
   getJakartaMonthBounds,
 } from '@/lib/archive/dashboard';
+import { formatRelativeTimeId } from '@/components/archive/letter-formatters';
 import {
   normalizeSearchParams,
   searchArchives,
@@ -341,6 +342,39 @@ describe('getDashboardSummary & GET /api/dashboard', () => {
         }),
       });
     }
+    mockDbSelect.mockReturnValueOnce({
+      from: vi.fn().mockReturnValue({
+        orderBy: vi.fn().mockReturnValue({
+          limit: vi.fn().mockResolvedValue([]),
+        }),
+      }),
+    });
+    mockDbSelect.mockReturnValueOnce({
+      from: vi.fn().mockReturnValue({
+        innerJoin: vi.fn().mockReturnValue({
+          innerJoin: vi.fn().mockReturnValue({
+            where: vi.fn().mockResolvedValue([{ count: 0 }]),
+          }),
+        }),
+      }),
+    });
+    mockDbSelect.mockReturnValueOnce({
+      from: vi.fn().mockReturnValue({
+        innerJoin: vi.fn().mockReturnValue({
+          innerJoin: vi.fn().mockReturnValue({
+            innerJoin: vi.fn().mockReturnValue({
+              innerJoin: vi.fn().mockReturnValue({
+                where: vi.fn().mockReturnValue({
+                  orderBy: vi.fn().mockReturnValue({
+                    limit: vi.fn().mockResolvedValue([]),
+                  }),
+                }),
+              }),
+            }),
+          }),
+        }),
+      }),
+    });
 
     const res = await dashboardRouteGet();
     expect(res.status).toBe(200);
@@ -354,6 +388,11 @@ describe('getDashboardSummary & GET /api/dashboard', () => {
       latestMasuk: null,
       latestKeluar: null,
       recentLetters: [],
+      actionableDispositions: {
+        totalActionable: 0,
+        items: [],
+      },
+      latestBackup: null,
     });
   });
 
@@ -388,6 +427,17 @@ describe('getDashboardSummary & GET /api/dashboard', () => {
       isCompressed: false,
     };
 
+    const backupRow = {
+      id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+      triggerType: 'OTOMATIS',
+      status: 'BERHASIL',
+      totalFiles: 12,
+      totalSizeBytes: 5242880,
+      errorMessage: null,
+      startedAt: new Date('2026-12-17T19:00:00.000Z'),
+      finishedAt: new Date('2026-12-17T19:01:30.000Z'),
+    };
+
     const whereArgs: SQL[] = [];
     const captureCountSelect = (count: number) => ({
       from: vi.fn().mockReturnValue({
@@ -420,7 +470,14 @@ describe('getDashboardSummary & GET /api/dashboard', () => {
       .mockReturnValueOnce(captureCountSelect(9))
       .mockReturnValueOnce(captureLetterSelect([masukRow]))
       .mockReturnValueOnce(captureLetterSelect([keluarRow]))
-      .mockReturnValueOnce(captureLetterSelect([keluarRow, masukRow]));
+      .mockReturnValueOnce(captureLetterSelect([keluarRow, masukRow]))
+      .mockReturnValueOnce({
+        from: vi.fn().mockReturnValue({
+          orderBy: vi.fn().mockReturnValue({
+            limit: vi.fn().mockResolvedValue([backupRow]),
+          }),
+        }),
+      });
 
     const summary = await getDashboardSummary(
       new Date('2026-12-18T10:00:00.000Z')
@@ -437,6 +494,16 @@ describe('getDashboardSummary & GET /api/dashboard', () => {
     expect(summary.recentLetters[0]?.recordedAt).toBe(
       '2026-12-18T02:00:00.000Z'
     );
+    expect(summary.latestBackup).toEqual({
+      id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+      triggerType: 'OTOMATIS',
+      status: 'BERHASIL',
+      totalFiles: 12,
+      totalSizeBytes: 5242880,
+      errorMessage: null,
+      startedAt: '2026-12-17T19:00:00.000Z',
+      finishedAt: '2026-12-17T19:01:30.000Z',
+    });
 
     expect(whereArgs).toHaveLength(6);
     const compiledWheres = whereArgs.map((arg) => dialect.sqlToQuery(arg));
@@ -448,5 +515,143 @@ describe('getDashboardSummary & GET /api/dashboard', () => {
     expect(compiledWheres[3]?.sql).toContain('"letters"."deleted_at" is null');
     expect(compiledWheres[4]?.sql).toContain('"letters"."deleted_at" is null');
     expect(compiledWheres[5]?.sql).toContain('"letters"."deleted_at" is null');
+  });
+
+  it('scopes actionableDispositions by departmentId for BAGIAN users in getDashboardSummary', async () => {
+    const deptId = '55555555-5555-4555-8555-555555555555';
+    const bagianUser: SessionUser = {
+      id: '44444444-4444-4444-8444-444444444444',
+      fullName: 'Siti Rahma',
+      email: 'kepegawaian@instansi.go.id',
+      jobTitle: 'Kepala Bagian Kepegawaian',
+      role: 'BAGIAN',
+      departmentId: deptId,
+    };
+
+    const capturedDispWheres: SQL[] = [];
+
+    const emptyCountSelect = () => ({
+      from: vi.fn().mockReturnValue({
+        where: vi.fn().mockResolvedValue([{ count: 0 }]),
+      }),
+    });
+    const emptyLetterSelect = () => ({
+      from: vi.fn().mockReturnValue({
+        innerJoin: vi.fn().mockReturnValue({
+          innerJoin: vi.fn().mockReturnValue({
+            where: vi.fn().mockReturnValue({
+              orderBy: vi.fn().mockReturnValue({
+                limit: vi.fn().mockResolvedValue([]),
+              }),
+            }),
+          }),
+        }),
+      }),
+    });
+
+    mockDbSelect
+      .mockReturnValueOnce(emptyCountSelect())
+      .mockReturnValueOnce(emptyCountSelect())
+      .mockReturnValueOnce(emptyCountSelect())
+      .mockReturnValueOnce(emptyLetterSelect())
+      .mockReturnValueOnce(emptyLetterSelect())
+      .mockReturnValueOnce(emptyLetterSelect())
+      .mockReturnValueOnce({
+        from: vi.fn().mockReturnValue({
+          orderBy: vi.fn().mockReturnValue({
+            limit: vi.fn().mockResolvedValue([]),
+          }),
+        }),
+      })
+      .mockReturnValueOnce({
+        from: vi.fn().mockReturnValue({
+          innerJoin: vi.fn().mockReturnValue({
+            innerJoin: vi.fn().mockReturnValue({
+              where: vi.fn((arg: SQL) => {
+                capturedDispWheres.push(arg);
+                return Promise.resolve([{ count: 3 }]);
+              }),
+            }),
+          }),
+        }),
+      })
+      .mockReturnValueOnce({
+        from: vi.fn().mockReturnValue({
+          innerJoin: vi.fn().mockReturnValue({
+            innerJoin: vi.fn().mockReturnValue({
+              innerJoin: vi.fn().mockReturnValue({
+                innerJoin: vi.fn().mockReturnValue({
+                  where: vi.fn((arg: SQL) => {
+                    capturedDispWheres.push(arg);
+                    return {
+                      orderBy: vi.fn().mockReturnValue({
+                        limit: vi.fn().mockResolvedValue([
+                          {
+                            recipientId: '11111111-1111-4111-8111-111111111119',
+                            dispositionId: '22222222-2222-4222-8222-222222222229',
+                            letterId: VALID_UUID,
+                            letterNumber: '115/SM/XII/2026',
+                            letterTitle: 'Edaran Cuti Bersama',
+                            senderUserId: STAF_TU_USER.id,
+                            senderName: STAF_TU_USER.fullName,
+                            departmentId: deptId,
+                            departmentName: 'Bagian Kepegawaian',
+                            instruction: 'Tindak lanjuti segera',
+                            dueDate: '2026-12-20',
+                            status: 'BELUM_DIBACA',
+                            version: 1,
+                            createdAt: new Date('2026-12-18T05:00:00.000Z'),
+                          },
+                        ]),
+                      }),
+                    };
+                  }),
+                }),
+              }),
+            }),
+          }),
+        }),
+      });
+
+    const summary = await getDashboardSummary(
+      bagianUser,
+      new Date('2026-12-18T10:00:00.000Z')
+    );
+
+    expect(summary.actionableDispositions.totalActionable).toBe(3);
+    expect(summary.actionableDispositions.items).toHaveLength(1);
+    expect(summary.actionableDispositions.items[0]).toMatchObject({
+      letterNumber: '115/SM/XII/2026',
+      departmentId: deptId,
+      status: 'BELUM_DIBACA',
+    });
+
+    expect(capturedDispWheres).toHaveLength(2);
+    const compiledDisp = dialect.sqlToQuery(capturedDispWheres[0]!);
+    expect(compiledDisp.params).toContain(deptId);
+  });
+});
+
+describe('formatRelativeTimeId', () => {
+  it('formats Indonesian relative timestamps accurately across ranges', () => {
+    const now = new Date('2026-12-18T10:00:00.000Z');
+    expect(formatRelativeTimeId('2026-12-18T09:59:30.000Z', now)).toBe(
+      'Baru saja'
+    );
+    expect(formatRelativeTimeId('2026-12-18T09:45:00.000Z', now)).toBe(
+      '15 menit lalu'
+    );
+    expect(formatRelativeTimeId('2026-12-18T07:00:00.000Z', now)).toBe(
+      '3 jam lalu'
+    );
+    expect(formatRelativeTimeId('2026-12-17T08:00:00.000Z', now)).toBe(
+      'Kemarin'
+    );
+    expect(formatRelativeTimeId('2026-12-15T08:00:00.000Z', now)).toBe(
+      '3 hari lalu'
+    );
+    expect(formatRelativeTimeId('2026-12-01T08:00:00.000Z', now)).toContain(
+      'Des 2026'
+    );
   });
 });

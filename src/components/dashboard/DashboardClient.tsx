@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import {
   AlertCircle,
@@ -13,10 +13,8 @@ import {
   FileImage,
   FileText,
   FolderOpen,
-  HardDrive,
   Inbox,
   Mail,
-  Send,
   X,
 } from 'lucide-react';
 import type { UserRole } from '@/db/schema';
@@ -31,6 +29,7 @@ import {
   formatRecordedAtId,
   getFileFormatLabel,
 } from '@/components/archive/letter-formatters';
+import { TodayActionPanel } from './TodayActionPanel';
 
 export type DashboardClientProps = {
   userRole: UserRole;
@@ -188,7 +187,7 @@ export function DashboardClient({
     }, durationMs);
   }
 
-  async function refreshDashboardSummary() {
+  const refreshDashboardSummary = useCallback(async () => {
     refreshAbortRef.current?.abort();
     const controller = new AbortController();
     refreshAbortRef.current = controller;
@@ -211,7 +210,24 @@ export function DashboardClient({
     } catch {
       // Ignore abort or transient refresh failures.
     }
-  }
+  }, []);
+
+  useEffect(() => {
+    function handleDispositionsRefresh() {
+      void refreshDashboardSummary();
+    }
+
+    window.addEventListener(
+      'earsip:dispositions-refresh',
+      handleDispositionsRefresh
+    );
+    return () => {
+      window.removeEventListener(
+        'earsip:dispositions-refresh',
+        handleDispositionsRefresh
+      );
+    };
+  }, [refreshDashboardSummary]);
 
   function handleCategoryCreated(created: CreatedLetterCategory) {
     setCategories((prev) => {
@@ -528,68 +544,11 @@ export function DashboardClient({
         </div>
 
         <aside className="space-y-6 lg:col-span-4">
-          <section
-            aria-labelledby="daily-tasks-heading"
-            className="rounded-2xl border border-[#e2e8f0] bg-white p-5 shadow-2xs"
-          >
-            <div className="border-b border-[#e2e8f0] pb-4">
-              <h2
-                id="daily-tasks-heading"
-                className="text-base font-bold text-[#0f172a]"
-              >
-                Yang Harus Dilakukan Hari Ini
-              </h2>
-              <p className="mt-0.5 text-xs text-[#64748b]">
-                Ringkasan tindak lanjut harian &amp; kesiapan cadangan data
-              </p>
-            </div>
-
-            <div className="mt-4 space-y-3.5">
-              <div className="rounded-xl border border-[#e2e8f0] bg-[#f8fafc] p-4">
-                <div className="flex items-start gap-3">
-                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#eef2ff] text-[#4f46e5]">
-                    <Send className="h-4 w-4" aria-hidden="true" />
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <p className="text-xs font-bold text-[#0f172a]">
-                        Disposisi Belum Ditindaklanjuti
-                      </p>
-                      <span className="rounded-full bg-white px-2 py-0.5 text-[10px] font-semibold text-[#64748b] ring-1 ring-[#e2e8f0]">
-                        Fase 3
-                      </span>
-                    </div>
-                    <p className="mt-1 text-xs leading-relaxed text-[#64748b]">
-                      Daftar disposisi masuk berstatus Belum dibaca dan Diproses
-                      akan tampil di sini saat modul Disposisi aktif.
-                    </p>
-                  </div>
-                </div>
-              </div>
-
-              <div className="rounded-xl border border-[#e2e8f0] bg-[#f8fafc] p-4">
-                <div className="flex items-start gap-3">
-                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-50 text-emerald-600">
-                    <HardDrive className="h-4 w-4" aria-hidden="true" />
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <p className="text-xs font-bold text-[#0f172a]">
-                        Status Backup Terakhir
-                      </p>
-                      <span className="rounded-full bg-white px-2 py-0.5 text-[10px] font-semibold text-[#64748b] ring-1 ring-[#e2e8f0]">
-                        Fase 3
-                      </span>
-                    </div>
-                    <p className="mt-1 text-xs leading-relaxed text-[#64748b]">
-                      Status cadangan otomatis ke Google Drive dan waktu backup
-                      terbaru akan ditampilkan di panel ini.
-                    </p>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </section>
+          <TodayActionPanel
+            userRole={userRole}
+            actionableDispositions={summary.actionableDispositions}
+            latestBackup={summary.latestBackup}
+          />
         </aside>
       </div>
 
@@ -611,6 +570,13 @@ export function DashboardClient({
           showToast({
             type: 'success',
             message: 'Arsip surat berhasil dihapus',
+          });
+        }}
+        onDispositionSent={() => {
+          void refreshDashboardSummary();
+          showToast({
+            type: 'success',
+            message: 'Disposisi surat masuk berhasil dikirim',
           });
         }}
       />

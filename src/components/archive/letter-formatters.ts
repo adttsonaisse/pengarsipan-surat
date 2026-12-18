@@ -114,6 +114,45 @@ export function formatRecordedAtId(value: string | Date): string {
 }
 
 /**
+ * Formats a timestamp as concise Indonesian relative time (`Baru saja`, `X menit lalu`, `Kemarin`)
+ * falling back to formatted date/time for items older than 7 days.
+ */
+export function formatRelativeTimeId(
+  value: string | Date,
+  now: Date = new Date()
+): string {
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return '-';
+  }
+
+  const diffMs = now.getTime() - date.getTime();
+  if (diffMs < 60_000) {
+    return 'Baru saja';
+  }
+
+  const diffMinutes = Math.floor(diffMs / 60_000);
+  if (diffMinutes < 60) {
+    return `${diffMinutes} menit lalu`;
+  }
+
+  const diffHours = Math.floor(diffMinutes / 60);
+  if (diffHours < 24) {
+    return `${diffHours} jam lalu`;
+  }
+
+  const diffDays = Math.floor(diffHours / 24);
+  if (diffDays === 1) {
+    return 'Kemarin';
+  }
+  if (diffDays < 7) {
+    return `${diffDays} hari lalu`;
+  }
+
+  return formatRecordedAtId(date);
+}
+
+/**
  * Returns today's calendar date (`YYYY-MM-DD`) in `Asia/Jakarta`.
  */
 export function getTodayJakartaIso(): string {

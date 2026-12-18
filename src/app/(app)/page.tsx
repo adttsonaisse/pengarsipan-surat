@@ -56,7 +56,7 @@ async function DashboardContent() {
   const todayLabel = formatIndonesianFullDate(now);
 
   const [summary, categories] = await Promise.all([
-    getDashboardSummary(now),
+    getDashboardSummary(user, now),
     listLetterCategories(),
   ]);
 

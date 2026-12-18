@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, type ComponentType } from 'react';
+import { useEffect, useRef, useState, type ComponentType } from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import {
@@ -90,6 +90,66 @@ export function Sidebar({
   const router = useRouter();
   const [isLoggingOut, setIsLoggingOut] = useState(false);
 
+  const [syncedServerUnread, setSyncedServerUnread] = useState(
+    unreadDispositionCount
+  );
+  const [liveUnreadCount, setLiveUnreadCount] = useState(
+    unreadDispositionCount
+  );
+
+  if (syncedServerUnread !== unreadDispositionCount) {
+    setSyncedServerUnread(unreadDispositionCount);
+    setLiveUnreadCount(unreadDispositionCount);
+  }
+
+  const refreshAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    async function refreshUnreadBadge() {
+      refreshAbortRef.current?.abort();
+      const controller = new AbortController();
+      refreshAbortRef.current = controller;
+
+      try {
+        const response = await fetch(
+          '/api/dispositions?status=BELUM_DIBACA&limit=1',
+          {
+            method: 'GET',
+            cache: 'no-store',
+            signal: controller.signal,
+          }
+        );
+        if (!response.ok || controller.signal.aborted) {
+          return;
+        }
+        const payload = (await response.json().catch(() => null)) as {
+          counts?: { belumDibaca?: number };
+        } | null;
+        if (typeof payload?.counts?.belumDibaca === 'number') {
+          setLiveUnreadCount(payload.counts.belumDibaca);
+        }
+      } catch {
+        // Ignore abort or transient refresh failures.
+      }
+    }
+
+    function handleDispositionsRefresh() {
+      void refreshUnreadBadge();
+    }
+
+    window.addEventListener(
+      'earsip:dispositions-refresh',
+      handleDispositionsRefresh
+    );
+    return () => {
+      refreshAbortRef.current?.abort();
+      window.removeEventListener(
+        'earsip:dispositions-refresh',
+        handleDispositionsRefresh
+      );
+    };
+  }, []);
+
   const navItems: NavItem[] = [
     { label: 'Dashboard', href: '/', icon: LayoutDashboard },
     { label: 'Arsip Surat', href: '/arsip-surat', icon: Mail },
@@ -99,7 +159,7 @@ export function Sidebar({
       label: 'Disposisi',
       href: '/disposisi',
       icon: Send,
-      badgeCount: unreadDispositionCount > 0 ? unreadDispositionCount : undefined,
+      badgeCount: liveUnreadCount > 0 ? liveUnreadCount : undefined,
     },
   ];
 
