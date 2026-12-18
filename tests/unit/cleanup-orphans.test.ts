@@ -14,7 +14,8 @@ function makeDeps(rows: StaleAssetRow[], over: Partial<CleanupDeps> = {}) {
     now: () => NOW,
     findStalePending: vi.fn(async () => rows),
     deleteRow: vi.fn(async () => {}),
-    markOrphaned: vi.fn(async () => {}),
+    claimRow: vi.fn(async () => true),
+    releaseClaim: vi.fn(async () => {}),
     storage: { delete: vi.fn(async () => {}) },
     ...over,
   };
@@ -22,22 +23,24 @@ function makeDeps(rows: StaleAssetRow[], over: Partial<CleanupDeps> = {}) {
 }
 
 describe('buildStalePendingCondition', () => {
-  it('filters only PENDING rows older than the cutoff', () => {
+  it('binds PENDING to status and the cutoff to uploaded_at', () => {
     const cutoff = new Date('2026-12-16T12:00:00Z');
     const q = new PgDialect().sqlToQuery(buildStalePendingCondition(cutoff));
-    expect(q.sql).toContain('"status"');
-    expect(q.sql).toContain('"uploaded_at" <');
-    expect(q.params).toContain('PENDING');
-    expect(q.params).not.toContain('ATTACHED');
-    expect(q.params.some((p) => p instanceof Date || typeof p === 'string')).toBe(true);
+    expect(q.sql).toMatch(/"status" = \$1/);
+    expect(q.sql).toMatch(/"uploaded_at" < \$2/);
+    expect(q.params[0]).toBe('PENDING');
+    const date = q.params[1];
+    expect(new Date(date as string | Date).getTime()).toBe(cutoff.getTime());
+    expect(q.params).toHaveLength(2);
   });
 });
 
 describe('cleanupOrphanedUploads', () => {
-  it('deletes storage object then row for stale PENDING', async () => {
+  it('claims, deletes storage object, then row for stale PENDING', async () => {
     const deps = makeDeps([{ id: 'a', storageKey: 'k/a' }]);
     const res = await cleanupOrphanedUploads(24, deps);
     expect(res).toEqual({ deletedCount: 1 });
+    expect(deps.claimRow).toHaveBeenCalledWith('a');
     expect(deps.storage.delete).toHaveBeenCalledWith('k/a');
     expect(deps.deleteRow).toHaveBeenCalledWith('a');
   });
@@ -52,7 +55,18 @@ describe('cleanupOrphanedUploads', () => {
     expect(deps.storage.delete).not.toHaveBeenCalled();
   });
 
-  it('keeps the row when storage delete throws and continues with others', async () => {
+  it('skips rows no longer PENDING at claim time (attached mid-run)', async () => {
+    const deps = makeDeps([{ id: 'a', storageKey: 'k/a' }], {
+      claimRow: vi.fn(async () => false),
+    });
+    const res = await cleanupOrphanedUploads(24, deps);
+    expect(res).toEqual({ deletedCount: 0 });
+    expect(deps.storage.delete).not.toHaveBeenCalled();
+    expect(deps.deleteRow).not.toHaveBeenCalled();
+    expect(deps.releaseClaim).not.toHaveBeenCalled();
+  });
+
+  it('releases the claim when storage delete throws and continues', async () => {
     const deps = makeDeps(
       [
         { id: 'a', storageKey: 'k/a' },
@@ -68,11 +82,12 @@ describe('cleanupOrphanedUploads', () => {
     );
     const res = await cleanupOrphanedUploads(24, deps);
     expect(res).toEqual({ deletedCount: 1 });
+    expect(deps.releaseClaim).toHaveBeenCalledWith('a');
     expect(deps.deleteRow).toHaveBeenCalledTimes(1);
     expect(deps.deleteRow).toHaveBeenCalledWith('b');
   });
 
-  it('marks ORPHANED when row delete hits an FK violation', async () => {
+  it('leaves row ORPHANED (no status overwrite) on FK violation', async () => {
     const fk = Object.assign(new Error('fk'), { code: '23503' });
     const deps = makeDeps([{ id: 'a', storageKey: 'k/a' }], {
       deleteRow: vi.fn(async () => {
@@ -81,6 +96,6 @@ describe('cleanupOrphanedUploads', () => {
     });
     const res = await cleanupOrphanedUploads(24, deps);
     expect(res).toEqual({ deletedCount: 0 });
-    expect(deps.markOrphaned).toHaveBeenCalledWith('a');
+    expect(deps.releaseClaim).not.toHaveBeenCalled();
   });
 });

@@ -8,8 +8,12 @@ export type StaleAssetRow = { id: string; storageKey: string };
 export type CleanupDeps = {
   now?: () => Date;
   findStalePending?: (cutoff: Date) => Promise<StaleAssetRow[]>;
+  /** Atomically PENDING -> ORPHANED; true only if this call changed the row. */
+  claimRow?: (id: string) => Promise<boolean>;
+  /** Undo a claim (ORPHANED -> PENDING) after a storage failure so it retries. */
+  releaseClaim?: (id: string) => Promise<void>;
+  /** Delete a claimed (ORPHANED) row. */
   deleteRow?: (id: string) => Promise<void>;
-  markOrphaned?: (id: string) => Promise<void>;
   storage?: { delete: (storageKey: string) => Promise<void> };
 };
 
@@ -49,18 +53,30 @@ export async function cleanupOrphanedUploads(
         .select({ id: fileAssets.id, storageKey: fileAssets.storageKey })
         .from(fileAssets)
         .where(buildStalePendingCondition(c)));
-  const deleteRow =
-    deps.deleteRow ??
+  const claimRow =
+    deps.claimRow ??
     (async (id: string) => {
-      await db.delete(fileAssets).where(eq(fileAssets.id, id));
+      const claimed = await db
+        .update(fileAssets)
+        .set({ status: 'ORPHANED' })
+        .where(and(eq(fileAssets.id, id), eq(fileAssets.status, 'PENDING')))
+        .returning({ id: fileAssets.id });
+      return claimed.length > 0;
     });
-  const markOrphaned =
-    deps.markOrphaned ??
+  const releaseClaim =
+    deps.releaseClaim ??
     (async (id: string) => {
       await db
         .update(fileAssets)
-        .set({ status: 'ORPHANED' })
-        .where(eq(fileAssets.id, id));
+        .set({ status: 'PENDING' })
+        .where(and(eq(fileAssets.id, id), eq(fileAssets.status, 'ORPHANED')));
+    });
+  const deleteRow =
+    deps.deleteRow ??
+    (async (id: string) => {
+      await db
+        .delete(fileAssets)
+        .where(and(eq(fileAssets.id, id), eq(fileAssets.status, 'ORPHANED')));
     });
 
   const rows = await findStalePending(cutoff);
@@ -72,33 +88,43 @@ export async function cleanupOrphanedUploads(
   let deletedCount = 0;
   for (const row of rows) {
     try {
+      if (!(await claimRow(row.id))) {
+        continue; // attached or otherwise changed since selection
+      }
+    } catch (error) {
+      console.error(
+        `[cleanup-orphans] claim failed for ${row.id}`,
+        error instanceof Error ? error.message : error
+      );
+      continue;
+    }
+    try {
       await storage.delete(row.storageKey);
     } catch (error) {
       console.error(
         `[cleanup-orphans] storage delete failed for ${row.id}; will retry next run`,
         error instanceof Error ? error.message : error
       );
+      try {
+        await releaseClaim(row.id);
+      } catch (releaseError) {
+        console.error(
+          `[cleanup-orphans] failed to release claim for ${row.id}`,
+          releaseError instanceof Error ? releaseError.message : releaseError
+        );
+      }
       continue;
     }
     try {
       await deleteRow(row.id);
       deletedCount += 1;
     } catch (error) {
-      if (isForeignKeyViolation(error)) {
-        try {
-          await markOrphaned(row.id);
-        } catch (markError) {
-          console.error(
-            `[cleanup-orphans] failed to mark ${row.id} ORPHANED`,
-            markError instanceof Error ? markError.message : markError
-          );
-        }
-      } else {
-        console.error(
-          `[cleanup-orphans] row delete failed for ${row.id}`,
-          error instanceof Error ? error.message : error
-        );
-      }
+      // FK violation: row stays ORPHANED (already claimed); never overwrite status.
+      console.error(
+        `[cleanup-orphans] row delete failed for ${row.id}` +
+          (isForeignKeyViolation(error) ? ' (FK; left ORPHANED)' : ''),
+        error instanceof Error ? error.message : error
+      );
     }
   }
   return { deletedCount };
