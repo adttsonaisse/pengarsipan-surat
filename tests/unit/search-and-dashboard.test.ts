@@ -23,6 +23,9 @@ import { GET as searchRouteGet } from '@/app/api/search/route';
 import { GET as dashboardRouteGet } from '@/app/api/dashboard/route';
 import {
   backupJobs,
+  departments,
+  dispositionRecipients,
+  dispositions,
   documentTypes,
   fileAssets,
   letterCategories,
@@ -204,6 +207,8 @@ describe('searchArchives & GET /api/search', () => {
     });
 
     async function clearAll() {
+      await ctx.db.delete(dispositionRecipients);
+      await ctx.db.delete(dispositions);
       await ctx.db.delete(letters);
       await ctx.db.delete(otherDocuments);
       await ctx.db.delete(fileAssets);
@@ -396,6 +401,48 @@ describe('searchArchives & GET /api/search', () => {
         actionableDispositions: { totalActionable: 0, items: [] },
         latestBackup: null,
       });
+    });
+
+    it('scopes actionable dispositions by department for BAGIAN and shows all to staff', async () => {
+      const [deptA] = await ctx.db
+        .insert(departments)
+        .values({ name: 'Bagian A', picName: 'PIC A' })
+        .returning();
+      const [deptB] = await ctx.db
+        .insert(departments)
+        .values({ name: 'Bagian B', picName: 'PIC B' })
+        .returning();
+      await mkLetter({ title: 'Surat Disposisi', letterNumber: 'D-1' });
+      const [letter] = await ctx.db.select().from(letters);
+      const [disp] = await ctx.db
+        .insert(dispositions)
+        .values({ letterId: letter.id, senderUserId: userId, instruction: 'Tindak lanjuti' })
+        .returning();
+      await ctx.db.insert(dispositionRecipients).values([
+        { dispositionId: disp.id, departmentId: deptA.id, status: 'BELUM_DIBACA' },
+        { dispositionId: disp.id, departmentId: deptB.id, status: 'DIPROSES' },
+      ]);
+      const now = new Date('2026-12-18T10:00:00.000Z');
+      const mkUser = (role: SessionUser['role'], departmentId: string | null): SessionUser => ({
+        ...STAF_TU_USER,
+        role,
+        departmentId,
+      });
+
+      const a = await getDashboardSummary(mkUser('BAGIAN', deptA.id), now);
+      expect(a.actionableDispositions.totalActionable).toBe(1);
+      expect(a.actionableDispositions.items.map((i) => i.departmentId)).toEqual([deptA.id]);
+
+      const none = await getDashboardSummary(mkUser('BAGIAN', null), now);
+      expect(none.actionableDispositions).toEqual({ totalActionable: 0, items: [] });
+
+      for (const role of ['STAF_TU', 'PIMPINAN'] as const) {
+        const all = await getDashboardSummary(mkUser(role, null), now);
+        expect(all.actionableDispositions.totalActionable).toBe(2);
+        expect(all.actionableDispositions.items.map((i) => i.departmentId).sort()).toEqual(
+          [deptA.id, deptB.id].sort()
+        );
+      }
     });
 
     it('counts KPIs against Jakarta month bounds and ignores soft-deleted rows', async () => {

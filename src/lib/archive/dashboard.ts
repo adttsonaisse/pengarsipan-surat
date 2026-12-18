@@ -137,7 +137,7 @@ export function extractFirstName(fullName: string): string {
 }
 
 /**
- * Computes UTC `Date` boundaries `[monthStart, nextMonthStart)` for the current `Asia/Jakarta` calendar month.
+ * Computes UTC `Date` boundaries `[monthStart, nextMonthStart)` for the current calendar month in `APP_TIMEZONE` (default `Asia/Jakarta`).
  */
 export function getJakartaMonthBounds(now: Date = new Date()): {
   monthStart: Date;
