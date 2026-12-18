@@ -8,55 +8,36 @@ Akun uji (peran): `ADMIN`, `STAF_TU`, `PIMPINAN`, `BAGIAN`. Peran pada tabel ada
 
 ## 1. Persiapan Lingkungan UAT
 
-### 1.1 Deploy dengan Docker Compose
+### 1.1 Deploy ke Vercel + Turso
 
-Prasyarat: Docker Engine + Docker Compose v2, akses internet untuk Google Drive, domain/URL **HTTPS** yang dapat diakses pengguna UAT. **HTTPS wajib:** cookie sesi bersifat `Secure` di produksi, sehingga login gagal lewat HTTP biasa (kecuali `http://localhost`). Pasang reverse proxy TLS (nginx/Caddy/Traefik) di depan `web:3000`; port `web` hanya dipublikasikan ke `127.0.0.1` (proxy berjalan di host yang sama).
+Lingkungan UAT/produksi berjalan di **Vercel** (aplikasi), **Turso** (database libSQL/SQLite), **Vercel Blob** (penyangga upload besar) dan **Google Drive** (penyimpanan dokumen). Panduan lengkap langkah demi langkah ada di [`docs/DEPLOY-VERCEL.md`](./DEPLOY-VERCEL.md): pembuatan database Turso, migrasi, bootstrap admin, variabel lingkungan, OAuth Google, cron, dan daftar smoke test pasca-deploy.
 
-```bash
-cp .env.production.example .env.production      # isi semua nilai (lihat 1.2)
-docker compose --env-file .env.production -f docker-compose.prod.yml up -d --build
-docker compose --env-file .env.production -f docker-compose.prod.yml ps
-```
+**HTTPS wajib:** cookie sesi bersifat `Secure` di produksi (Vercel menyediakan HTTPS otomatis).
 
-Stack terdiri dari 3 layanan: `postgres` (PostgreSQL 16, volume `earsip_pgdata`), `web` (Next.js standalone, port loopback `127.0.0.1:WEB_PORT`, default 3000) dan `scheduler` (backup otomatis + pembersihan upload yatim). Layanan `web` menjalankan migrasi database (`node dist/db/migrate.mjs`) sebelum server menyala; `scheduler` baru menyala setelah `web` sehat sehingga tidak berpacu dengan migrasi.
+### 1.2 Variabel lingkungan
 
-Verifikasi cepat: `curl -I https://<domain>/login` (atau `curl -I http://127.0.0.1:3000/login` dari host) → `200` dengan header `X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy`; `docker compose ... logs scheduler` memuat `[scheduler] started (timezone Asia/Jakarta)`.
-
-### 1.2 Variabel lingkungan (`.env.production`)
-
-| Variabel | Wajib | Keterangan |
-|---|---|---|
-| `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` | Ya | Kredensial PostgreSQL; `DATABASE_URL` dirakit otomatis oleh compose. |
-| `APP_URL` | Ya | URL publik **HTTPS** aplikasi (tanpa `/` di akhir). |
-| `ENCRYPTION_KEY` | Ya | 64 karakter hex (`openssl rand -hex 32`). Mengenkripsi token OAuth Google; jangan diganti setelah Drive terhubung. |
-| `STORAGE_DRIVER` | Ya | `gdrive` (produksi) atau `local` (volume `earsip_storage`). |
-| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Jika `gdrive` | Kredensial OAuth dari Google Cloud Console. |
-| `GOOGLE_REDIRECT_URI` | Ya | Harus sama persis dengan Authorized redirect URI, mis. `https://<host>/api/integrations/gdrive/callback`. |
-| `APP_TIMEZONE` | Tidak | Zona waktu scheduler/jam backup (default `Asia/Jakarta`). |
-| `WEB_PORT` | Tidak | Port loopback host (`127.0.0.1`) untuk `web` (default 3000); arahkan reverse proxy TLS ke sini. |
-
-Yang sudah ditetapkan di image/compose: `GS_BINARY_PATH=/usr/bin/gs`, `LOCAL_STORAGE_DIR=/app/storage`, `TZ=Asia/Jakarta`, `pg_dump`/`pg_restore` versi 16 tersedia di `PATH`. Jangan commit `.env.production`.
+Daftar lengkap variabel produksi (`DATABASE_URL`, `DATABASE_AUTH_TOKEN`, `ENCRYPTION_KEY`, `STORAGE_DRIVER`, `UPLOAD_TRANSPORT`, `PDF_COMPRESSION`, `BLOB_READ_WRITE_TOKEN`, `CRON_SECRET`, `GOOGLE_*`, `APP_URL`, `APP_TIMEZONE`) ada di tabel pada `docs/DEPLOY-VERCEL.md`. Jangan commit file `.env*` berisi rahasia.
 
 ### 1.3 Akun admin pertama
 
-Image produksi tidak berisi `tsx`/sumber TypeScript, dan akun contoh dari `npm run db:seed` (kata sandi `Password123!`) **tidak boleh** dipakai di produksi. Gunakan skrip bootstrap (idempoten) yang ikut dibundel di image: mengisi data master (bagian, kategori surat, jenis dokumen), baris default `system_settings` (termasuk backup otomatis harian 02:00), dan **satu** akun `ADMIN` dari variabel lingkungan.
+Akun contoh dari `npm run db:seed` (kata sandi `Password123!`) **tidak boleh** dipakai di produksi. Gunakan skrip bootstrap (idempoten) dari mesin pengembang yang menunjuk ke database Turso: mengisi data master (bagian, kategori surat, jenis dokumen), baris default `system_settings` (termasuk backup otomatis harian 02:00), dan **satu** akun `ADMIN`.
 
 ```bash
-docker compose --env-file .env.production -f docker-compose.prod.yml run --rm \
-  -e BOOTSTRAP_ADMIN_EMAIL=admin@instansi.go.id \
-  -e BOOTSTRAP_ADMIN_PASSWORD='<minimal 12 karakter>' \
-  -e BOOTSTRAP_ADMIN_NAME='Nama Admin' \
-  web node dist/db/bootstrap.mjs
+DATABASE_URL='libsql://<db>.turso.io' DATABASE_AUTH_TOKEN='<token>' \
+BOOTSTRAP_ADMIN_EMAIL=admin@instansi.go.id \
+BOOTSTRAP_ADMIN_PASSWORD='<minimal 12 karakter>' \
+BOOTSTRAP_ADMIN_NAME='Nama Admin' \
+npm run db:bootstrap
 ```
 
 - `BOOTSTRAP_ADMIN_EMAIL` dan `BOOTSTRAP_ADMIN_PASSWORD` (minimal 12 karakter) wajib; `BOOTSTRAP_ADMIN_NAME` opsional.
-- Jalankan setelah `web` pernah menyala sekali (migrasi database sudah diterapkan). Aman dijalankan ulang: data master memakai `ON CONFLICT DO NOTHING`, dan jika email admin sudah ada, akun tersebut tidak diubah (kata sandi tidak ditimpa).
-- Jangan simpan `BOOTSTRAP_*` di `.env.production`; ganti/hapus riwayat shell setelah selesai. Buat akun pengguna lain dari menu Pengaturan → Pengguna & Bagian.
+- Jalankan setelah `npm run db:migrate` pada database yang sama. Aman dijalankan ulang: data master tidak digandakan, dan jika email admin sudah ada, akun tersebut tidak diubah (kata sandi tidak ditimpa).
+- Jangan simpan `BOOTSTRAP_*` di Vercel; hapus riwayat shell setelah selesai. Buat akun pengguna lain dari menu Pengaturan → Pengguna & Bagian.
 
 ### 1.4 Prasyarat data uji
 
 - Minimal 1 surat masuk dan 1 surat keluar (agar AC-001.1, AC-007.x, AC-012.x dapat diuji); lingkungan kosong dipakai untuk AC-001.3.
-- File uji: `scan-sk.pdf` (≈18,6 MB), `foto-undangan.jpg` (≈1,2 MB), `laporan.pdf` (>25 MB), `data-pegawai.xlsx`.
+- File uji: `scan-sk.pdf` (≈18,6 MB), `foto-undangan.jpg` (≈1,2 MB), `laporan.pdf` (>25 MB), `data-pegawai.xlsx`. Di Vercel, file di atas ±4 MB diunggah lewat jalur Vercel Blob (`UPLOAD_TRANSPORT=blob`), jadi sertakan minimal satu PDF >5 MB.
 - Google Drive terhubung (AC-003.x, AC-016.x) dan satu entri riwayat backup gagal (AC-016.2).
 
 ## 2. Checklist Kriteria Penerimaan
@@ -80,7 +61,7 @@ docker compose --env-file .env.production -f docker-compose.prod.yml run --rm \
 
 | ID | Skenario (Given / When) | Peran | Hasil yang Diharapkan (Then) | Status | Catatan |
 |---|---|---|---|---|---|
-| AC-003.1 | _(Happy Path PDF)_ **Given** batas ukuran upload `25 MB` dan Google Drive terhubung, **When** pengguna memilih file `scan-sk.pdf` berukuran `18,6 MB` | Staf / Admin | sistem menampilkan status `Dikompres` dengan progress bar, mengompres PDF, mengunggah ke Drive, dan mengubah status menjadi `Berhasil`. | ☐ Lulus ☐ Gagal | |
+| AC-003.1 | _(Happy Path PDF)_ **Given** batas ukuran upload `25 MB` dan Google Drive terhubung, **When** pengguna memilih file `scan-sk.pdf` berukuran `18,6 MB` | Staf / Admin | sistem menampilkan status `Dikompres` dengan progress bar, mengompres PDF, mengunggah ke Drive, dan mengubah status menjadi `Berhasil`. **Catatan Vercel:** kompresi PDF dimatikan (`PDF_COMPRESSION=off`, Ghostscript tidak tersedia); PDF tersimpan apa adanya (`isCompressed=false`) dan status `Dikompres` tidak muncul. Cukup verifikasi unggah ke Drive sampai `Berhasil`; uji `Dikompres` hanya jika `gs` tersedia. | ☐ Lulus ☐ Gagal | |
 | AC-003.2 | _(Happy Path JPG)_ **Given** file `foto-undangan.jpg` berukuran `1,2 MB`, **When** file diunggah | Staf / Admin | sistem langsung mengunggah ke Google Drive dan menampilkan status `Berhasil`. | ☐ Lulus ☐ Gagal | |
 | AC-003.3 | _(Validasi Ukuran Berlebih)_ **Given** batas ukuran upload `25 MB`, **When** pengguna memilih `laporan.pdf` berukuran `31,4 MB` | Staf / Admin | file ditolak dengan status `Gagal`, pesan `"Ukuran terlalu besar, maks. 25 MB"`, dan tidak dikirim ke Google Drive. | ☐ Lulus ☐ Gagal | |
 | AC-003.4 | _(Validasi Format Ditolak)_ **Given** pengguna memilih `data-pegawai.xlsx`, **When** file ditambahkan ke dropzone | Staf / Admin | file ditolak dengan status `Gagal` dan pesan `"Format tidak didukung, hanya PDF atau JPG"`. | ☐ Lulus ☐ Gagal | |
@@ -168,9 +149,9 @@ docker compose --env-file .env.production -f docker-compose.prod.yml run --rm \
 
 | ID | Skenario (Given / When) | Peran | Hasil yang Diharapkan (Then) | Status | Catatan |
 |---|---|---|---|---|---|
-| AC-016.1 | _(Backup Manual)_ **Given** Google Drive berstatus `Terhubung`, **When** Admin mengklik `Backup sekarang` | Admin | job backup manual dijalankan dan setelah selesai muncul di posisi teratas `Riwayat backup` dengan label `Manual`. | ☐ Lulus ☐ Gagal | |
+| AC-016.1 | _(Backup Manual)_ **Given** Google Drive berstatus `Terhubung`, **When** Admin mengklik `Backup sekarang` | Admin | job backup manual dijalankan dan setelah selesai muncul di posisi teratas `Riwayat backup` dengan label `Manual`. **Catatan:** backup berformat snapshot data aplikasi (berkas `.json.gz`, bukan `pg_dump`) yang disimpan ke Google Drive; backup otomatis dipicu oleh Vercel Cron (lihat `docs/DEPLOY-VERCEL.md`). | ☐ Lulus ☐ Gagal | |
 | AC-016.2 | _(Coba Lagi Backup Gagal)_ **Given** terdapat entri riwayat berstatus gagal (`Gagal, koneksi Drive terputus`) dan koneksi Drive telah pulih, **When** Admin mengklik `Coba lagi` | Admin | sistem menjalankan ulang proses backup dan mencatat hasilnya. | ☐ Lulus ☐ Gagal | |
-| AC-016.3 | _(Konfirmasi Restore)_ **Given** Admin mengklik `Restore` pada satu entri riwayat yang berhasil | Admin | sistem menampilkan dialog konfirmasi eksplisit (termasuk peringatan bahwa data saat ini akan diganti) sebelum memproses pemulihan. | ☐ Lulus ☐ Gagal | |
+| AC-016.3 | _(Konfirmasi Restore)_ **Given** Admin mengklik `Restore` pada satu entri riwayat yang berhasil | Admin | sistem menampilkan dialog konfirmasi eksplisit (termasuk peringatan bahwa data saat ini akan diganti) sebelum memproses pemulihan. **Catatan:** restore berjalan dalam satu transaksi (atomik) dan Admin yang melakukan restore tetap login setelahnya. | ☐ Lulus ☐ Gagal | |
 
 ## 3. Catatan Audit UI, Aksesibilitas & Responsif (Fase 4, Langkah 1)
 

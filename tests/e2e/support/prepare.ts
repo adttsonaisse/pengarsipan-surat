@@ -1,17 +1,15 @@
 /**
  * Deterministic E2E environment bootstrap. Runs BEFORE the app server starts
  * (see the webServer command in playwright.config.ts):
- *   1. drop & recreate the dedicated `earsip_e2e` database,
+ *   1. wipe & recreate the dedicated libSQL file DB (`.e2e-data/e2e.db`),
  *   2. run migrations + seed against it,
  *   3. wipe the isolated local storage directory.
- * The dev database (`earsip`) is never modified.
+ * The dev database (`.data/dev.db`) is never modified.
  */
 import { spawnSync } from 'node:child_process';
 import { mkdir, rm } from 'node:fs/promises';
-import { Client } from 'pg';
 import {
-  E2E_DB_NAME,
-  E2E_MAINTENANCE_DB_URL,
+  E2E_DATA_DIR,
   E2E_STORAGE_DIR,
   REPO_ROOT,
   buildAppEnv,
@@ -29,15 +27,8 @@ function runNpm(script: string): void {
 }
 
 async function main(): Promise<void> {
-  const admin = new Client({ connectionString: E2E_MAINTENANCE_DB_URL });
-  await admin.connect();
-  try {
-    await admin.query(`DROP DATABASE IF EXISTS ${E2E_DB_NAME} WITH (FORCE)`);
-    await admin.query(`CREATE DATABASE ${E2E_DB_NAME}`);
-  } finally {
-    await admin.end();
-  }
-
+  await rm(E2E_DATA_DIR, { recursive: true, force: true });
+  await mkdir(E2E_DATA_DIR, { recursive: true });
   await rm(E2E_STORAGE_DIR, { recursive: true, force: true });
   await mkdir(E2E_STORAGE_DIR, { recursive: true });
 
