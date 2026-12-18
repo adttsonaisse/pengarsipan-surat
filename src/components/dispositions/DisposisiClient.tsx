@@ -126,6 +126,10 @@ function buildDisposisiBrowserUrl(filters: DisposisiFilters): string {
   return qs ? `/disposisi?${qs}` : '/disposisi';
 }
 
+function getDisposisiFilterKey(filters: DisposisiFilters): string {
+  return `${filters.status}\0${filters.q}`;
+}
+
 export function DisposisiClient({
   userRole,
   initialData,
@@ -135,8 +139,9 @@ export function DisposisiClient({
 
   const [syncedServerProps, setSyncedServerProps] = useState({
     data: initialData,
-    filters: initialFilters,
+    filterKey: getDisposisiFilterKey(initialFilters),
   });
+  const [serverSyncSeq, setServerSyncSeq] = useState(0);
 
   const [listData, setListData] = useState<DisposisiListData>(initialData);
   const [statusFilter, setStatusFilter] = useState<DispositionStatusFilter>(
@@ -153,21 +158,54 @@ export function DisposisiClient({
   );
   const [toast, setToast] = useState<ToastBanner | null>(null);
 
+  const nextServerFilterKey = getDisposisiFilterKey(initialFilters);
+  const currentClientFilterKey = getDisposisiFilterKey({
+    status: statusFilter,
+    q: debouncedQuery,
+  });
+
   if (
     syncedServerProps.data !== initialData ||
-    syncedServerProps.filters !== initialFilters
+    syncedServerProps.filterKey !== nextServerFilterKey
   ) {
+    const serverFilterChanged =
+      syncedServerProps.filterKey !== nextServerFilterKey;
+    const hasExpandedPagination =
+      listData.items.length > initialData.items.length;
+    const hasActiveClientFetch = isLoadingList || isLoadingMore;
+    const clientAlreadyMatchesNextServerFilter =
+      currentClientFilterKey === nextServerFilterKey;
+
     setSyncedServerProps({
       data: initialData,
-      filters: initialFilters,
+      filterKey: nextServerFilterKey,
     });
-    setListData(initialData);
-    setStatusFilter(initialFilters.status);
-    setSearchInput(initialFilters.q);
-    setDebouncedQuery(initialFilters.q);
-    setIsLoadingList(false);
-    setIsLoadingMore(false);
-    setListError(null);
+
+    if (serverFilterChanged) {
+      if (
+        !(
+          clientAlreadyMatchesNextServerFilter &&
+          (hasExpandedPagination || hasActiveClientFetch)
+        )
+      ) {
+        setListData(initialData);
+        setStatusFilter(initialFilters.status);
+        setSearchInput(initialFilters.q);
+        setDebouncedQuery(initialFilters.q);
+        setIsLoadingList(false);
+        setIsLoadingMore(false);
+        setListError(null);
+        setServerSyncSeq((n) => n + 1);
+      }
+    } else if (
+      !hasExpandedPagination &&
+      !hasActiveClientFetch &&
+      clientAlreadyMatchesNextServerFilter &&
+      searchInput === initialFilters.q
+    ) {
+      setListData(initialData);
+      setListError(null);
+    }
   }
 
   const fetchAbortRef = useRef<AbortController | null>(null);
@@ -196,9 +234,12 @@ export function DisposisiClient({
   }, []);
 
   useEffect(() => {
+    if (serverSyncSeq === 0) {
+      return;
+    }
     cancelPendingSearchDebounce();
     fetchAbortRef.current?.abort();
-  }, [initialData, initialFilters, cancelPendingSearchDebounce]);
+  }, [serverSyncSeq, cancelPendingSearchDebounce]);
 
   useEffect(() => {
     return () => {

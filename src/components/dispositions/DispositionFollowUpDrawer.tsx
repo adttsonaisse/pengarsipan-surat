@@ -6,7 +6,6 @@ import {
   useState,
   type FormEvent,
 } from 'react';
-import { useRouter } from 'next/navigation';
 import {
   AlertCircle,
   Calendar,
@@ -85,8 +84,6 @@ function DispositionFollowUpDrawerBody({
   onSaved?: (updated: DispositionRecipientDetail) => void;
   onReloaded?: (fresh: DispositionRecipientDetail) => void;
 }) {
-  const router = useRouter();
-
   const [fetchState, setFetchState] = useState<FetchState>({
     status: 'loading',
   });
@@ -220,7 +217,6 @@ function DispositionFollowUpDrawerBody({
       }
 
       window.dispatchEvent(new CustomEvent('earsip:dispositions-refresh'));
-      router.refresh();
       onSaved?.(payload.disposition);
       onClose();
     } catch {
