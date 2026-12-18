@@ -2,6 +2,11 @@ import { and, desc, eq, inArray } from 'drizzle-orm';
 import { db } from '@/db';
 import { backupJobs, systemSettings, type BackupFrequency } from '@/db/schema';
 import { runBackupJob } from './engine';
+import {
+  DEFAULT_AUTO_BACKUP_ENABLED,
+  DEFAULT_BACKUP_FREQUENCY,
+  DEFAULT_BACKUP_TIME,
+} from '@/lib/settings/defaults';
 import { shouldTriggerAutoBackup } from './schedule-matcher';
 
 export type AutoBackupTickDeps = {
@@ -12,6 +17,12 @@ export type AutoBackupTickDeps = {
   } | null>;
   loadLastOtomatisStartedAt?: () => Promise<Date | null>;
   runBackup?: () => Promise<unknown>;
+};
+
+export const DEFAULT_AUTO_BACKUP_SETTINGS = {
+  enabled: DEFAULT_AUTO_BACKUP_ENABLED,
+  frequency: DEFAULT_BACKUP_FREQUENCY,
+  backupTime: DEFAULT_BACKUP_TIME,
 };
 
 /** One scheduler tick: load settings + last run, decide, run. Returns whether a backup was started. */
@@ -52,10 +63,8 @@ export async function runAutoBackupTick(
   const run =
     deps.runBackup ?? (() => runBackupJob({ triggerType: 'OTOMATIS' }));
 
-  const settings = await loadSettings();
-  if (!settings) {
-    return false;
-  }
+  // No row yet: mirror getSystemSettings() fallbacks so the worker matches what the UI shows.
+  const settings = (await loadSettings()) ?? DEFAULT_AUTO_BACKUP_SETTINGS;
   const last = await loadLast();
   if (
     !shouldTriggerAutoBackup({

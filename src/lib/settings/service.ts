@@ -7,16 +7,17 @@ import {
 } from '@/db/schema';
 import { recordAuditLog } from '@/lib/audit';
 import {
+  DEFAULT_AUTO_BACKUP_ENABLED,
+  DEFAULT_BACKUP_FREQUENCY,
+  DEFAULT_BACKUP_TIME,
+  DEFAULT_GDRIVE_ROOT_FOLDER,
+  DEFAULT_MAX_UPLOAD_SIZE_MB,
+  DEFAULT_SETTINGS_ID,
+} from './defaults';
+import {
   updateSettingsSchema,
   type UpdateSettingsInput,
 } from './validation';
-
-const DEFAULT_SETTINGS_ID = 'default';
-const DEFAULT_MAX_UPLOAD_SIZE_MB = 25;
-const DEFAULT_AUTO_BACKUP_ENABLED = true;
-const DEFAULT_BACKUP_FREQUENCY: BackupFrequency = 'DAILY';
-const DEFAULT_BACKUP_TIME = '02:00';
-const DEFAULT_GDRIVE_ROOT_FOLDER = '/e-Arsip';
 
 export type SystemSettingsDto = {
   id: string;

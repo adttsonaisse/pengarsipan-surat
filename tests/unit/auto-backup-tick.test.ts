@@ -27,13 +27,25 @@ describe('runAutoBackupTick', () => {
     expect(runBackup).not.toHaveBeenCalled();
   });
 
-  it('skips when settings row is missing', async () => {
+  it('uses fallback defaults (daily 02:00, enabled) when settings row is missing', async () => {
     const runBackup = vi.fn(async () => {});
-    expect(
-      await runAutoBackupTick(now, {
-        loadSettings: async () => null,
-        runBackup,
-      })
-    ).toBe(false);
+    const ran = await runAutoBackupTick(now, {
+      loadSettings: async () => null,
+      loadLastOtomatisStartedAt: async () => null,
+      runBackup,
+    });
+    expect(ran).toBe(true);
+    expect(runBackup).toHaveBeenCalledOnce();
+  });
+
+  it('does not run on missing settings row before the default backup time', async () => {
+    const runBackup = vi.fn(async () => {});
+    const ran = await runAutoBackupTick(new Date('2026-12-17T01:00:00+07:00'), {
+      loadSettings: async () => null,
+      loadLastOtomatisStartedAt: async () => null,
+      runBackup,
+    });
+    expect(ran).toBe(false);
+    expect(runBackup).not.toHaveBeenCalled();
   });
 });

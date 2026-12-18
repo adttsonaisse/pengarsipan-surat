@@ -1,4 +1,4 @@
-// Bundles the scheduler worker and the production migrator into self-contained
+// Bundles the scheduler worker and the production migrator/bootstrap into self-contained
 // ESM files so the standalone image needs neither tsx nor the TypeScript sources.
 import { build } from 'esbuild';
 
@@ -33,4 +33,9 @@ await build({
   ...shared,
   entryPoints: ['src/db/migrate.ts'],
   outfile: 'dist/db/migrate.mjs',
+});
+await build({
+  ...shared,
+  entryPoints: ['src/db/bootstrap.ts'],
+  outfile: 'dist/db/bootstrap.mjs',
 });
