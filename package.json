@@ -14,7 +14,8 @@
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
     "db:seed": "tsx src/db/seed.ts",
-    "worker:scheduler": "tsx src/workers/scheduler.ts"
+    "worker:scheduler": "tsx src/workers/scheduler.ts",
+    "build:workers": "node scripts/build-workers.mjs"
   },
   "dependencies": {
     "bcryptjs": "^3.0.3",
@@ -41,6 +42,7 @@
     "@vitest/coverage-v8": "^4.1.12",
     "babel-plugin-react-compiler": "1.0.0",
     "drizzle-kit": "^0.31.11",
+    "esbuild": "^0.28.2",
     "eslint": "^10",
     "eslint-config-next": "16.5.2",
     "tailwindcss": "4.3.3",
