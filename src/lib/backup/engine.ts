@@ -215,6 +215,58 @@ function mapBackupJobRow(row: BackupJobRow): BackupJobRecord {
   };
 }
 
+async function reconcileBackupJobRecord(job: BackupJobRecord): Promise<void> {
+  const values = {
+    id: job.id,
+    triggerType: job.triggerType,
+    status: job.status,
+    totalFiles: job.totalFiles,
+    totalSizeBytes: job.totalSizeBytes,
+    storageKey: job.storageKey,
+    errorMessage: job.errorMessage,
+    createdBy: job.createdBy,
+    startedAt: new Date(job.startedAt),
+    finishedAt: job.finishedAt ? new Date(job.finishedAt) : null,
+  };
+  const updateSet = {
+    status: values.status,
+    totalFiles: values.totalFiles,
+    totalSizeBytes: values.totalSizeBytes,
+    storageKey: values.storageKey,
+    errorMessage: values.errorMessage,
+    finishedAt: values.finishedAt,
+  };
+
+  try {
+    await db
+      .insert(backupJobs)
+      .values(values)
+      .onConflictDoUpdate({
+        target: backupJobs.id,
+        set: updateSet,
+      });
+  } catch (error) {
+    const errObj = error as {
+      code?: string;
+      cause?: { code?: string };
+    } | null;
+    const pgCode = errObj?.code ?? errObj?.cause?.code;
+    if (pgCode === '23503' && values.createdBy !== null) {
+      try {
+        await db
+          .insert(backupJobs)
+          .values({ ...values, createdBy: null })
+          .onConflictDoUpdate({
+            target: backupJobs.id,
+            set: updateSet,
+          });
+      } catch {
+        // Best-effort reconciliation so a DB error never masks restore or rollback outcome
+      }
+    }
+  }
+}
+
 function formatBackupFilename(date: Date = new Date()): string {
   const timeZone = process.env.APP_TIMEZONE?.trim() || 'Asia/Jakarta';
   const parts = new Intl.DateTimeFormat('en-US', {
@@ -528,18 +580,22 @@ export async function runBackupJob(
         }
       );
 
-      await recordAuditLog({
-        actorUserId: input.actorUserId ?? null,
-        action: 'BACKUP_COMPLETED',
-        entityType: 'backup_job',
-        entityId: createdJob.id,
-        metadata: {
-          triggerType: input.triggerType,
-          totalFiles,
-          totalSizeBytes: buffer.byteLength,
-          storageKey: uploadResult.storageKey,
-        },
-      });
+      try {
+        await recordAuditLog({
+          actorUserId: input.actorUserId ?? null,
+          action: 'BACKUP_COMPLETED',
+          entityType: 'backup_job',
+          entityId: createdJob.id,
+          metadata: {
+            triggerType: input.triggerType,
+            totalFiles,
+            totalSizeBytes: buffer.byteLength,
+            storageKey: uploadResult.storageKey,
+          },
+        });
+      } catch {
+        // Best-effort audit logging so completed backup is never reverted to GAGAL
+      }
 
       if (input.returnBuffer) {
         return { ...record, buffer };
@@ -682,6 +738,8 @@ export async function restoreFromBackup(input: {
 
     const storage = input.deps?.storage ?? getStorageProvider();
     const restoreDbFn = input.deps?.restoreDb ?? restoreDb;
+    const targetRecord = mapBackupJobRow(targetJob);
+    let preSnapshotJob: BackupJobRecord | null = null;
 
     try {
       const sequenceResult = await executeRestoreSequence({
@@ -693,6 +751,7 @@ export async function restoreFromBackup(input: {
             returnBuffer: true,
             _lockToken: lockToken,
           });
+          preSnapshotJob = preSnapshot;
           return {
             id: preSnapshot.id,
             buffer: preSnapshot.buffer,
@@ -716,6 +775,11 @@ export async function restoreFromBackup(input: {
         },
       });
 
+      await reconcileBackupJobRecord(targetRecord);
+      if (preSnapshotJob) {
+        await reconcileBackupJobRecord(preSnapshotJob);
+      }
+
       try {
         await recordAuditLog({
           actorUserId: input.actorUserId,
@@ -737,6 +801,9 @@ export async function restoreFromBackup(input: {
       };
     } catch (error) {
       if (error instanceof RestoreRolledBackError) {
+        if (preSnapshotJob) {
+          await reconcileBackupJobRecord(preSnapshotJob);
+        }
         try {
           await recordAuditLog({
             actorUserId: input.actorUserId,

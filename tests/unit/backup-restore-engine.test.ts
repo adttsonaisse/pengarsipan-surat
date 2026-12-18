@@ -221,6 +221,17 @@ function mockInsertReturning(row: unknown) {
   return valuesMock;
 }
 
+function mockInsertReconcile() {
+  const onConflictDoUpdateMock = vi.fn().mockResolvedValue(undefined);
+  const valuesMock = vi.fn().mockReturnValue({
+    onConflictDoUpdate: onConflictDoUpdateMock,
+  });
+  mockDbInsert.mockReturnValueOnce({
+    values: valuesMock,
+  });
+  return { valuesMock, onConflictDoUpdateMock };
+}
+
 function mockUpdateReturning(row: unknown) {
   const setMock = vi.fn().mockReturnValue({
     where: vi.fn().mockReturnValue({
@@ -635,13 +646,54 @@ describe('Backup & Restore Engine', () => {
       expect(result.errorMessage).toBe('dump failed');
       await expect(access(seenTempDir)).rejects.toThrow();
     });
+
+    it('keeps backup BERHASIL and does not notify failure when BACKUP_COMPLETED audit log throws', async () => {
+      const runningRow = makeBackupDbRow({
+        id: BACKUP_ID_1,
+        status: 'BERJALAN',
+        totalFiles: 0,
+        totalSizeBytes: 0,
+        storageKey: null,
+        finishedAt: null,
+      });
+      const completedRow = makeBackupDbRow({
+        id: BACKUP_ID_1,
+        status: 'BERHASIL',
+        totalFiles: 6,
+        totalSizeBytes: 11,
+        storageKey: 'backups/ok.dump',
+      });
+
+      mockInsertReturning(runningRow);
+      mockSelectReturning([{ count: 6 }]);
+      mockUpdateReturning(completedRow);
+      mockRecordAuditLog.mockRejectedValueOnce(new Error('audit db failure'));
+
+      const result = await runBackupJob({
+        triggerType: 'MANUAL',
+        actorUserId: ADMIN_USER.id,
+        deps: {
+          storage: createMockStorage(),
+          dumpDb: async (outPath) => {
+            await writeFile(outPath, Buffer.from('valid-bytes'));
+          },
+        },
+      });
+
+      expect(result.status).toBe('BERHASIL');
+      expect(result.storageKey).toBe('backups/ok.dump');
+      expect(mockDbUpdate).toHaveBeenCalledTimes(1);
+      expect(mockNotifyAdminsBackupFailed).not.toHaveBeenCalled();
+    });
   });
 
   describe('restoreFromBackup and retryBackupJob', () => {
-    it('creates PRE_RESTORE snapshot, applies target dump, and logs BACKUP_RESTORED', async () => {
+    it('creates PRE_RESTORE snapshot, applies target dump, reconciles both backup_jobs rows, and logs BACKUP_RESTORED', async () => {
       const targetRow = makeBackupDbRow({
         id: BACKUP_ID_1,
         status: 'BERHASIL',
+        totalFiles: 12,
+        totalSizeBytes: 2048,
         storageKey: 'backups/target.dump',
       });
       const preRunningRow = makeBackupDbRow({
@@ -655,6 +707,8 @@ describe('Backup & Restore Engine', () => {
         id: PRE_RESTORE_ID,
         triggerType: 'PRE_RESTORE',
         status: 'BERHASIL',
+        totalFiles: 3,
+        totalSizeBytes: 19,
         storageKey: 'backups/pre-restore.dump',
       });
 
@@ -662,6 +716,8 @@ describe('Backup & Restore Engine', () => {
       mockInsertReturning(preRunningRow);
       mockSelectReturning([{ count: 3 }]);
       mockUpdateReturning(preCompletedRow);
+      const reconcileTarget = mockInsertReconcile();
+      const reconcilePre = mockInsertReconcile();
 
       const storage = createMockStorage();
       const restoreDbSpy = vi.fn(async () => undefined);
@@ -684,6 +740,41 @@ describe('Backup & Restore Engine', () => {
       });
       expect(storage.download).toHaveBeenCalledWith('backups/target.dump');
       expect(restoreDbSpy).toHaveBeenCalledTimes(1);
+      expect(reconcileTarget.valuesMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id: BACKUP_ID_1,
+          status: 'BERHASIL',
+          storageKey: 'backups/target.dump',
+          totalFiles: 12,
+          totalSizeBytes: 2048,
+        })
+      );
+      expect(reconcileTarget.onConflictDoUpdateMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          set: expect.objectContaining({
+            status: 'BERHASIL',
+            storageKey: 'backups/target.dump',
+          }),
+        })
+      );
+      expect(reconcilePre.valuesMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id: PRE_RESTORE_ID,
+          triggerType: 'PRE_RESTORE',
+          status: 'BERHASIL',
+          storageKey: 'backups/pre-restore.dump',
+          totalFiles: 3,
+          totalSizeBytes: 19,
+        })
+      );
+      expect(reconcilePre.onConflictDoUpdateMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          set: expect.objectContaining({
+            status: 'BERHASIL',
+            storageKey: 'backups/pre-restore.dump',
+          }),
+        })
+      );
       expect(mockRecordAuditLog).toHaveBeenCalledWith(
         expect.objectContaining({
           actorUserId: ADMIN_USER.id,
@@ -694,7 +785,7 @@ describe('Backup & Restore Engine', () => {
       );
     });
 
-    it('rolls back using PRE_RESTORE buffer and logs BACKUP_RESTORE_ROLLED_BACK when restoreDb fails', async () => {
+    it('rolls back using PRE_RESTORE buffer, reconciles PRE_RESTORE row, and logs BACKUP_RESTORE_ROLLED_BACK when restoreDb fails', async () => {
       const targetRow = makeBackupDbRow({
         id: BACKUP_ID_1,
         status: 'BERHASIL',
@@ -711,6 +802,8 @@ describe('Backup & Restore Engine', () => {
         id: PRE_RESTORE_ID,
         triggerType: 'PRE_RESTORE',
         status: 'BERHASIL',
+        totalFiles: 3,
+        totalSizeBytes: 21,
         storageKey: 'backups/pre-restore.dump',
       });
 
@@ -718,6 +811,7 @@ describe('Backup & Restore Engine', () => {
       mockInsertReturning(preRunningRow);
       mockSelectReturning([{ count: 3 }]);
       mockUpdateReturning(preCompletedRow);
+      const reconcilePre = mockInsertReconcile();
 
       const storage = createMockStorage();
       const seenContents: string[] = [];
@@ -751,6 +845,24 @@ describe('Backup & Restore Engine', () => {
         'target-dump-bytes',
         'safe-pre-restore-dump',
       ]);
+      expect(reconcilePre.valuesMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id: PRE_RESTORE_ID,
+          triggerType: 'PRE_RESTORE',
+          status: 'BERHASIL',
+          storageKey: 'backups/pre-restore.dump',
+          totalFiles: 3,
+          totalSizeBytes: 21,
+        })
+      );
+      expect(reconcilePre.onConflictDoUpdateMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          set: expect.objectContaining({
+            status: 'BERHASIL',
+            storageKey: 'backups/pre-restore.dump',
+          }),
+        })
+      );
       expect(mockRecordAuditLog).toHaveBeenCalledWith(
         expect.objectContaining({
           action: 'BACKUP_RESTORE_ROLLED_BACK',
@@ -1122,6 +1234,7 @@ describe('Backup & Restore Engine', () => {
           status: 'BERHASIL',
         })
       );
+      mockInsertReconcile();
 
       let restoreCallCount = 0;
       mockExecFile.mockImplementation(
@@ -1233,6 +1346,8 @@ describe('Backup & Restore Engine', () => {
           status: 'BERHASIL',
         })
       );
+      mockInsertReconcile();
+      mockInsertReconcile();
 
       const okRestore = await restoreBackupRoute(
         makeJsonRequest(
@@ -1247,6 +1362,66 @@ describe('Backup & Restore Engine', () => {
         restoredFromId: BACKUP_ID_1,
         preRestoreBackupId: PRE_RESTORE_ID,
       });
+    });
+
+    it('keeps clean restore successful when backup_jobs reconciliation encounters FK error or DB failure', async () => {
+      const targetRow = makeBackupDbRow({
+        id: BACKUP_ID_1,
+        status: 'BERHASIL',
+        storageKey: 'backups/target.dump',
+      });
+      const preRunningRow = makeBackupDbRow({
+        id: PRE_RESTORE_ID,
+        triggerType: 'PRE_RESTORE',
+        status: 'BERJALAN',
+        storageKey: null,
+        finishedAt: null,
+      });
+      const preCompletedRow = makeBackupDbRow({
+        id: PRE_RESTORE_ID,
+        triggerType: 'PRE_RESTORE',
+        status: 'BERHASIL',
+        storageKey: 'backups/pre-restore.dump',
+      });
+
+      mockSelectLimitReturning([targetRow]);
+      mockInsertReturning(preRunningRow);
+      mockSelectReturning([{ count: 1 }]);
+      mockUpdateReturning(preCompletedRow);
+      // Target reconcile succeeds
+      mockInsertReconcile();
+      // Pre-restore reconcile hits 23503 FK error then succeeds with createdBy: null
+      const fkErr = Object.assign(new Error('fk violation'), { code: '23503' });
+      mockDbInsert.mockReturnValueOnce({
+        values: vi.fn().mockReturnValue({
+          onConflictDoUpdate: vi.fn().mockRejectedValueOnce(fkErr),
+        }),
+      });
+      const fallbackReconcile = mockInsertReconcile();
+
+      const result = await restoreFromBackup({
+        backupJobId: BACKUP_ID_1,
+        actorUserId: ADMIN_USER.id,
+        deps: {
+          storage: createMockStorage(),
+          dumpDb: async (outPath) => {
+            await writeFile(outPath, Buffer.from('pre-dump'));
+          },
+          restoreDb: async () => undefined,
+        },
+      });
+
+      expect(result).toEqual({
+        restoredFromId: BACKUP_ID_1,
+        preRestoreBackupId: PRE_RESTORE_ID,
+      });
+      expect(fallbackReconcile.valuesMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id: PRE_RESTORE_ID,
+          createdBy: null,
+          status: 'BERHASIL',
+        })
+      );
     });
   });
 });
