@@ -4,22 +4,33 @@ import {
   buildStalePendingCondition,
   cleanupOrphanedUploads,
   type CleanupDeps,
+  type RowTx,
   type StaleAssetRow,
 } from '@/lib/upload/cleanup-orphans';
 
 const NOW = new Date('2026-12-17T12:00:00Z');
 
-function makeDeps(rows: StaleAssetRow[], over: Partial<CleanupDeps> = {}) {
+function makeDeps(
+  rows: StaleAssetRow[],
+  over: Partial<CleanupDeps> = {},
+  txOver: Partial<RowTx> = {}
+) {
+  const tx = {
+    lockStalePending: vi.fn(async (id: string) =>
+      rows.find((r) => r.id === id) ?? null
+    ),
+    deleteGuarded: vi.fn(async () => true),
+    ...txOver,
+  };
   const deps = {
     now: () => NOW,
     findStalePending: vi.fn(async () => rows),
-    deleteRow: vi.fn(async () => {}),
-    claimRow: vi.fn(async () => true),
-    releaseClaim: vi.fn(async () => {}),
+    withRowTx: vi.fn(async (fn: (t: RowTx) => Promise<unknown>) => fn(tx)),
+    markOrphaned: vi.fn(async () => {}),
     storage: { delete: vi.fn(async () => {}) },
     ...over,
   };
-  return deps as typeof deps & CleanupDeps;
+  return { deps: deps as typeof deps & CleanupDeps, tx };
 }
 
 describe('buildStalePendingCondition', () => {
@@ -36,38 +47,33 @@ describe('buildStalePendingCondition', () => {
 });
 
 describe('cleanupOrphanedUploads', () => {
-  it('claims, deletes storage object, then row for stale PENDING', async () => {
-    const deps = makeDeps([{ id: 'a', storageKey: 'k/a' }]);
-    const res = await cleanupOrphanedUploads(24, deps);
-    expect(res).toEqual({ deletedCount: 1 });
-    expect(deps.claimRow).toHaveBeenCalledWith('a');
+  it('locks, deletes storage object, then row for stale PENDING', async () => {
+    const { deps, tx } = makeDeps([{ id: 'a', storageKey: 'k/a' }]);
+    expect(await cleanupOrphanedUploads(24, deps)).toEqual({ deletedCount: 1 });
+    expect(tx.lockStalePending).toHaveBeenCalledWith('a', new Date('2026-12-16T12:00:00Z'));
     expect(deps.storage.delete).toHaveBeenCalledWith('k/a');
-    expect(deps.deleteRow).toHaveBeenCalledWith('a');
+    expect(tx.deleteGuarded).toHaveBeenCalledWith('a');
   });
 
-  it('passes cutoff = now - maxAgeHours to the finder (recent kept)', async () => {
-    const deps = makeDeps([]);
-    const res = await cleanupOrphanedUploads(24, deps);
-    expect(res).toEqual({ deletedCount: 0 });
-    expect(deps.findStalePending).toHaveBeenCalledWith(
-      new Date('2026-12-16T12:00:00Z')
-    );
+  it('passes cutoff = now - maxAgeHours to the finder', async () => {
+    const { deps } = makeDeps([]);
+    expect(await cleanupOrphanedUploads(24, deps)).toEqual({ deletedCount: 0 });
+    expect(deps.findStalePending).toHaveBeenCalledWith(new Date('2026-12-16T12:00:00Z'));
     expect(deps.storage.delete).not.toHaveBeenCalled();
   });
 
-  it('skips rows no longer PENDING at claim time (attached mid-run)', async () => {
-    const deps = makeDeps([{ id: 'a', storageKey: 'k/a' }], {
-      claimRow: vi.fn(async () => false),
+  it('skips with no storage call when the row is no longer stale PENDING', async () => {
+    const { deps, tx } = makeDeps([{ id: 'a', storageKey: 'k/a' }], {}, {
+      lockStalePending: vi.fn(async () => null),
     });
-    const res = await cleanupOrphanedUploads(24, deps);
-    expect(res).toEqual({ deletedCount: 0 });
+    expect(await cleanupOrphanedUploads(24, deps)).toEqual({ deletedCount: 0 });
     expect(deps.storage.delete).not.toHaveBeenCalled();
-    expect(deps.deleteRow).not.toHaveBeenCalled();
-    expect(deps.releaseClaim).not.toHaveBeenCalled();
+    expect(tx.deleteGuarded).not.toHaveBeenCalled();
+    expect(deps.markOrphaned).not.toHaveBeenCalled();
   });
 
-  it('releases the claim when storage delete throws and continues', async () => {
-    const deps = makeDeps(
+  it('storage throws: no row delete, not counted, not marked, continues', async () => {
+    const { deps, tx } = makeDeps(
       [
         { id: 'a', storageKey: 'k/a' },
         { id: 'b', storageKey: 'k/b' },
@@ -80,22 +86,37 @@ describe('cleanupOrphanedUploads', () => {
         },
       }
     );
-    const res = await cleanupOrphanedUploads(24, deps);
-    expect(res).toEqual({ deletedCount: 1 });
-    expect(deps.releaseClaim).toHaveBeenCalledWith('a');
-    expect(deps.deleteRow).toHaveBeenCalledTimes(1);
-    expect(deps.deleteRow).toHaveBeenCalledWith('b');
+    expect(await cleanupOrphanedUploads(24, deps)).toEqual({ deletedCount: 1 });
+    expect(tx.deleteGuarded).toHaveBeenCalledTimes(1);
+    expect(tx.deleteGuarded).toHaveBeenCalledWith('b');
+    expect(deps.markOrphaned).not.toHaveBeenCalled();
   });
 
-  it('leaves row ORPHANED (no status overwrite) on FK violation', async () => {
+  it('non-FK delete error: not counted, not marked (tx rolls back)', async () => {
+    const { deps } = makeDeps([{ id: 'a', storageKey: 'k/a' }], {}, {
+      deleteGuarded: vi.fn(async () => {
+        throw new Error('connection reset');
+      }),
+    });
+    expect(await cleanupOrphanedUploads(24, deps)).toEqual({ deletedCount: 0 });
+    expect(deps.markOrphaned).not.toHaveBeenCalled();
+  });
+
+  it('FK violation: marks ORPHANED (guarded dep) and does not count', async () => {
     const fk = Object.assign(new Error('fk'), { code: '23503' });
-    const deps = makeDeps([{ id: 'a', storageKey: 'k/a' }], {
-      deleteRow: vi.fn(async () => {
+    const { deps } = makeDeps([{ id: 'a', storageKey: 'k/a' }], {}, {
+      deleteGuarded: vi.fn(async () => {
         throw fk;
       }),
     });
-    const res = await cleanupOrphanedUploads(24, deps);
-    expect(res).toEqual({ deletedCount: 0 });
-    expect(deps.releaseClaim).not.toHaveBeenCalled();
+    expect(await cleanupOrphanedUploads(24, deps)).toEqual({ deletedCount: 0 });
+    expect(deps.markOrphaned).toHaveBeenCalledWith('a');
+  });
+
+  it('guarded delete removing 0 rows is not counted', async () => {
+    const { deps } = makeDeps([{ id: 'a', storageKey: 'k/a' }], {}, {
+      deleteGuarded: vi.fn(async () => false),
+    });
+    expect(await cleanupOrphanedUploads(24, deps)).toEqual({ deletedCount: 0 });
   });
 });
