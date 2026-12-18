@@ -6,7 +6,7 @@ import {
   useState,
   type FormEvent,
 } from 'react';
-import { useRouter, useSearchParams } from 'next/navigation';
+import { useSearchParams } from 'next/navigation';
 import {
   AlertCircle,
   AlertTriangle,
@@ -144,12 +144,17 @@ export function ArsipSuratClient({
   initialListData,
   initialFilters,
 }: ArsipSuratClientProps) {
-  const router = useRouter();
   const searchParams = useSearchParams();
   const { uploadedQueue, setUploadedQueue, clearQueue } = useUploadModal();
 
   const canWrite = canAccess(userRole, 'letters:write');
   const canExport = canAccess(userRole, 'letters:export');
+
+  const [syncedServerProps, setSyncedServerProps] = useState({
+    categories: initialCategories,
+    listData: initialListData,
+    filters: initialFilters,
+  });
 
   const [categories, setCategories] =
     useState<LetterCategoryItem[]>(initialCategories);
@@ -176,6 +181,29 @@ export function ArsipSuratClient({
   const [queueProcessedCount, setQueueProcessedCount] = useState(0);
   const [toast, setToast] = useState<ToastBanner | null>(null);
 
+  if (
+    syncedServerProps.categories !== initialCategories ||
+    syncedServerProps.listData !== initialListData ||
+    syncedServerProps.filters !== initialFilters
+  ) {
+    setSyncedServerProps({
+      categories: initialCategories,
+      listData: initialListData,
+      filters: initialFilters,
+    });
+    setCategories(initialCategories);
+    setListData(initialListData);
+    setLetterType(initialFilters.letterType);
+    setSearchInput(initialFilters.q);
+    setDebouncedQuery(initialFilters.q);
+    setCategoryId(initialFilters.categoryId);
+    setDateFrom(initialFilters.dateFrom);
+    setDateTo(initialFilters.dateTo);
+    setPage(initialFilters.page);
+    setListError(null);
+    setIsLoadingList(false);
+  }
+
   const fetchAbortRef = useRef<AbortController | null>(null);
   const requestSeqRef = useRef(0);
   const searchDebounceRef = useRef<number | null>(null);
@@ -194,6 +222,13 @@ export function ArsipSuratClient({
   const isFormDrawerOpen =
     isQueueActive || isCreateDrawerOpen || editingLetter !== null;
 
+  function cancelPendingSearchDebounce() {
+    if (searchDebounceRef.current !== null) {
+      window.clearTimeout(searchDebounceRef.current);
+      searchDebounceRef.current = null;
+    }
+  }
+
   function showToast(nextToast: ToastBanner, durationMs = 5000) {
     setToast(nextToast);
     if (toastTimerRef.current !== null) {
@@ -205,11 +240,14 @@ export function ArsipSuratClient({
   }
 
   useEffect(() => {
+    cancelPendingSearchDebounce();
+    fetchAbortRef.current?.abort();
+  }, [initialCategories, initialListData, initialFilters]);
+
+  useEffect(() => {
     return () => {
       fetchAbortRef.current?.abort();
-      if (searchDebounceRef.current !== null) {
-        window.clearTimeout(searchDebounceRef.current);
-      }
+      cancelPendingSearchDebounce();
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
@@ -322,6 +360,7 @@ export function ArsipSuratClient({
   }
 
   function applyFilters(nextFilters: ArsipSuratFilters) {
+    cancelPendingSearchDebounce();
     setLetterType(nextFilters.letterType);
     setDebouncedQuery(nextFilters.q);
     setCategoryId(nextFilters.categoryId);
@@ -339,7 +378,7 @@ export function ArsipSuratClient({
     }
     applyFilters({
       letterType: nextType,
-      q: debouncedQuery,
+      q: searchInput.trim(),
       categoryId,
       dateFrom,
       dateTo,
@@ -349,10 +388,9 @@ export function ArsipSuratClient({
 
   function handleSearchChange(value: string) {
     setSearchInput(value);
-    if (searchDebounceRef.current !== null) {
-      window.clearTimeout(searchDebounceRef.current);
-    }
+    cancelPendingSearchDebounce();
     searchDebounceRef.current = window.setTimeout(() => {
+      searchDebounceRef.current = null;
       const trimmed = value.trim();
       applyFilters({
         letterType,
@@ -367,9 +405,6 @@ export function ArsipSuratClient({
 
   function handleSearchSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (searchDebounceRef.current !== null) {
-      window.clearTimeout(searchDebounceRef.current);
-    }
     applyFilters({
       letterType,
       q: searchInput.trim(),
@@ -381,9 +416,7 @@ export function ArsipSuratClient({
   }
 
   function handleClearSearch() {
-    if (searchDebounceRef.current !== null) {
-      window.clearTimeout(searchDebounceRef.current);
-    }
+    cancelPendingSearchDebounce();
     setSearchInput('');
     if (debouncedQuery !== '') {
       applyFilters({
@@ -398,9 +431,6 @@ export function ArsipSuratClient({
   }
 
   function handleResetFilters() {
-    if (searchDebounceRef.current !== null) {
-      window.clearTimeout(searchDebounceRef.current);
-    }
     setSearchInput('');
     applyFilters({
       letterType,
@@ -513,9 +543,11 @@ export function ArsipSuratClient({
     mode: 'create' | 'edit';
     duplicateWarning?: string;
   }) {
+    cancelPendingSearchDebounce();
+    const activeQuery = searchInput.trim();
     const nextFilters: ArsipSuratFilters = {
       letterType: letter.letterType,
-      q: debouncedQuery,
+      q: activeQuery,
       categoryId,
       dateFrom,
       dateTo,
@@ -530,11 +562,11 @@ export function ArsipSuratClient({
         setQueueProcessedCount(savedIndex);
         setUploadedQueue((prev) => prev.slice(1));
         setLetterType(letter.letterType);
+        setDebouncedQuery(activeQuery);
         setPage(1);
         syncBrowserUrl(nextFilters, true);
         void fetchLetters(nextFilters, true);
         void refreshCategories();
-        router.refresh();
 
         showToast(
           duplicateWarning
@@ -553,11 +585,11 @@ export function ArsipSuratClient({
       clearQueue();
       setQueueProcessedCount(0);
       setLetterType(letter.letterType);
+      setDebouncedQuery(activeQuery);
       setPage(1);
       syncBrowserUrl(nextFilters, false);
       void fetchLetters(nextFilters, false);
       void refreshCategories();
-      router.refresh();
 
       showToast(
         duplicateWarning
@@ -580,7 +612,6 @@ export function ArsipSuratClient({
     setEditingLetter(null);
     applyFilters(nextFilters);
     void refreshCategories();
-    router.refresh();
 
     if (duplicateWarning) {
       showToast({
@@ -599,17 +630,20 @@ export function ArsipSuratClient({
   }
 
   function handleLetterDeleted() {
+    cancelPendingSearchDebounce();
+    const activeQuery = searchInput.trim();
     const currentFilters: ArsipSuratFilters = {
       letterType,
-      q: debouncedQuery,
+      q: activeQuery,
       categoryId,
       dateFrom,
       dateTo,
       page,
     };
+    setDebouncedQuery(activeQuery);
+    syncBrowserUrl(currentFilters, isQueueActive);
     void fetchLetters(currentFilters, isQueueActive);
     void refreshCategories();
-    router.refresh();
     showToast({
       type: 'success',
       message: 'Arsip surat berhasil dihapus',
@@ -807,7 +841,7 @@ export function ArsipSuratClient({
               onChange={(event) =>
                 applyFilters({
                   letterType,
-                  q: debouncedQuery,
+                  q: searchInput.trim(),
                   categoryId: event.target.value,
                   dateFrom,
                   dateTo,
@@ -836,7 +870,7 @@ export function ArsipSuratClient({
                 onChange={(event) =>
                   applyFilters({
                     letterType,
-                    q: debouncedQuery,
+                    q: searchInput.trim(),
                     categoryId,
                     dateFrom: event.target.value,
                     dateTo,
@@ -854,7 +888,7 @@ export function ArsipSuratClient({
                 onChange={(event) =>
                   applyFilters({
                     letterType,
-                    q: debouncedQuery,
+                    q: searchInput.trim(),
                     categoryId,
                     dateFrom,
                     dateTo: event.target.value,
@@ -891,9 +925,9 @@ export function ArsipSuratClient({
             <button
               type="button"
               onClick={() =>
-                void fetchLetters({
+                applyFilters({
                   letterType,
-                  q: debouncedQuery,
+                  q: searchInput.trim(),
                   categoryId,
                   dateFrom,
                   dateTo,
@@ -1138,7 +1172,7 @@ export function ArsipSuratClient({
                 onClick={() =>
                   applyFilters({
                     letterType,
-                    q: debouncedQuery,
+                    q: searchInput.trim(),
                     categoryId,
                     dateFrom,
                     dateTo,
@@ -1168,7 +1202,7 @@ export function ArsipSuratClient({
                       if (entry !== page) {
                         applyFilters({
                           letterType,
-                          q: debouncedQuery,
+                          q: searchInput.trim(),
                           categoryId,
                           dateFrom,
                           dateTo,
@@ -1194,7 +1228,7 @@ export function ArsipSuratClient({
                 onClick={() =>
                   applyFilters({
                     letterType,
-                    q: debouncedQuery,
+                    q: searchInput.trim(),
                     categoryId,
                     dateFrom,
                     dateTo,
