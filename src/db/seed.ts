@@ -71,7 +71,7 @@ export async function seedDatabase(database: Database = getDb()): Promise<void> 
     await tx
       .insert(departments)
       .values([...SEED_DEPARTMENTS])
-      .onConflictDoNothing({ target: departments.name });
+      .onConflictDoNothing();
 
     const [kepegawaianDept] = await tx
       .select({ id: departments.id })

@@ -1,11 +1,12 @@
 import { and, eq, lt, type SQL } from 'drizzle-orm';
 import { db as defaultDb, type Database } from '@/db';
-import { fileAssets } from '@/db/schema';
+import { fileAssets, type StorageDriver } from '@/db/schema';
 import { isForeignKeyConstraintError } from '@/lib/db/errors';
 import { withImmediateTx } from '@/lib/db/tx';
 import { getStorageProvider } from '@/lib/storage';
 
-export type StaleAssetRow = { id: string; storageKey: string };
+export type StoredObject = { storageKey: string; storageDriver: StorageDriver };
+export type StaleAssetRow = { id: string };
 
 export type CleanupDeps = {
   db?: Database;
@@ -13,12 +14,15 @@ export type CleanupDeps = {
   findStalePending?: (cutoff: Date) => Promise<StaleAssetRow[]>;
   /**
    * Short immediate transaction: DELETE the row if it is still stale PENDING and return its
-   * storage key, or null when it was attached / removed / no longer stale. Must not do network I/O.
+   * storage location, or null when it was attached / removed / no longer stale. Must not do network I/O.
    */
-  deleteStalePending?: (id: string, cutoff: Date) => Promise<string | null>;
+  deleteStalePending?: (id: string, cutoff: Date) => Promise<StoredObject | null>;
   /** UPDATE status='ORPHANED' WHERE id AND status='PENDING' (after rollback). */
   markOrphaned?: (id: string) => Promise<void>;
-  storage?: { delete: (storageKey: string) => Promise<void> };
+  /** Provider for the driver the object was stored with, which may differ from STORAGE_DRIVER. */
+  getStorage?: (driver: StorageDriver) => {
+    delete: (storageKey: string) => Promise<void>;
+  };
 };
 
 /** Only PENDING rows uploaded before `cutoff`; ATTACHED/ORPHANED are never matched. */
@@ -49,7 +53,7 @@ export async function cleanupOrphanedUploads(
     deps.findStalePending ??
     ((c: Date) =>
       db
-        .select({ id: fileAssets.id, storageKey: fileAssets.storageKey })
+        .select({ id: fileAssets.id })
         .from(fileAssets)
         .where(buildStalePendingCondition(c)));
   const deleteStalePending =
@@ -59,8 +63,11 @@ export async function cleanupOrphanedUploads(
         const removed = await tx
           .delete(fileAssets)
           .where(and(eq(fileAssets.id, id), buildStalePendingCondition(c)))
-          .returning({ storageKey: fileAssets.storageKey });
-        return removed[0]?.storageKey ?? null;
+          .returning({
+            storageKey: fileAssets.storageKey,
+            storageDriver: fileAssets.storageDriver,
+          });
+        return removed[0] ?? null;
       }));
   const markOrphaned =
     deps.markOrphaned ??
@@ -75,13 +82,13 @@ export async function cleanupOrphanedUploads(
   if (rows.length === 0) {
     return { deletedCount: 0 };
   }
-  const storage = deps.storage ?? getStorageProvider();
+  const getStorage = deps.getStorage ?? getStorageProvider;
 
   let deletedCount = 0;
   for (const candidate of rows) {
-    let storageKey: string | null;
+    let removed: StoredObject | null;
     try {
-      storageKey = await deleteStalePending(candidate.id, cutoff);
+      removed = await deleteStalePending(candidate.id, cutoff);
     } catch (error) {
       const message = error instanceof Error ? error.message : error;
       if (isForeignKeyViolation(error)) {
@@ -105,14 +112,14 @@ export async function cleanupOrphanedUploads(
       }
       continue;
     }
-    if (storageKey === null) continue; // attached / removed / no longer stale
+    if (removed === null) continue; // attached / removed / no longer stale
 
     deletedCount += 1;
     try {
-      await storage.delete(storageKey);
+      await getStorage(removed.storageDriver).delete(removed.storageKey);
     } catch (error) {
       console.error(
-        `[cleanup-orphans] row ${candidate.id} deleted but storage object "${storageKey}" could not be removed (leaked, delete manually)`,
+        `[cleanup-orphans] row ${candidate.id} deleted but ${removed.storageDriver} object "${removed.storageKey}" could not be removed (leaked, delete manually)`,
         error instanceof Error ? error.message : error
       );
     }

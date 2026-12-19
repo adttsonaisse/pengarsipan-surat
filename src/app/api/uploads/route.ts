@@ -3,10 +3,18 @@ import { requireApiSession } from '@/lib/auth/rbac';
 import { getUploadTransport } from '@/lib/upload/config';
 import { normalizeUploadedFilename } from '@/lib/upload/file-route-helpers';
 import {
+  BodyTooLargeError,
+  BYTES_PER_MB,
+  fileTooLarge,
+  getMaxUploadSizeMb,
   ingestBlobUpload,
   ingestUpload,
+  readCapped,
   type IngestResult,
 } from '@/lib/upload/ingest';
+
+/** Room for multipart boundaries and part headers on top of the file itself. */
+const MULTIPART_OVERHEAD_BYTES = 64 * 1024;
 
 function toResponse(result: IngestResult): NextResponse {
   if (result.ok) {
@@ -71,10 +79,21 @@ export async function POST(request: NextRequest) {
     return handleBlobIngest(request, auth.user.id);
   }
 
+  // formData() buffers the whole body, so the size limit has to be enforced before it runs.
+  const maxUploadSizeMb = await getMaxUploadSizeMb();
   let formData: FormData;
   try {
-    formData = await request.formData();
-  } catch {
+    const body = await readCapped(
+      request,
+      maxUploadSizeMb * BYTES_PER_MB + MULTIPART_OVERHEAD_BYTES
+    );
+    formData = await new Response(body, {
+      headers: { 'content-type': contentType },
+    }).formData();
+  } catch (error) {
+    if (error instanceof BodyTooLargeError) {
+      return toResponse(fileTooLarge(maxUploadSizeMb));
+    }
     return invalidPayload();
   }
 
@@ -101,6 +120,7 @@ export async function POST(request: NextRequest) {
       originalFilename: normalizeUploadedFilename(rawFilename),
       declaredMime: fileEntry.type || '',
       actorUserId: auth.user.id,
+      maxUploadSizeMb,
     })
   );
 }

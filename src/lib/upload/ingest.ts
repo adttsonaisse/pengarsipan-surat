@@ -23,7 +23,7 @@ import { validateUploadedFile } from '@/lib/upload/validate';
 
 const DEFAULT_SETTINGS_ID = 'default';
 const DEFAULT_MAX_UPLOAD_SIZE_MB = 25;
-const BYTES_PER_MB = 1024 * 1024;
+export const BYTES_PER_MB = 1024 * 1024;
 const FETCH_SIZE_MARGIN_BYTES = 1024;
 const BLOB_HOST_SUFFIX = '.public.blob.vercel-storage.com';
 
@@ -52,6 +52,14 @@ export type IngestUploadInput = {
 
 function fail(status: number, error: string, code: string): IngestResult {
   return { ok: false, status, error, code };
+}
+
+export function fileTooLarge(maxUploadSizeMb: number): IngestResult {
+  return fail(
+    413,
+    `Ukuran terlalu besar, maks. ${maxUploadSizeMb} MB`,
+    'FILE_TOO_LARGE'
+  );
 }
 
 /** Month folder in the app timezone (the server runs in UTC on Vercel). */
@@ -215,21 +223,25 @@ export async function ingestUpload(input: IngestUploadInput): Promise<IngestResu
   }
 }
 
-class BlobTooLargeError extends Error {}
+export class BodyTooLargeError extends Error {}
 
 /**
- * Reads a response body, aborting as soon as it exceeds maxBytes.
+ * Reads a request or response body, aborting as soon as it exceeds maxBytes. A declared
+ * `content-length` over the limit is rejected before anything is read.
  */
-async function readCapped(response: Response, maxBytes: number): Promise<Buffer> {
-  const declared = Number(response.headers.get('content-length'));
+export async function readCapped(
+  source: Pick<Response, 'headers' | 'body'>,
+  maxBytes: number
+): Promise<Buffer<ArrayBuffer>> {
+  const declared = Number(source.headers.get('content-length'));
   if (Number.isFinite(declared) && declared > maxBytes) {
-    await response.body?.cancel().catch(() => {});
-    throw new BlobTooLargeError();
+    await source.body?.cancel().catch(() => {});
+    throw new BodyTooLargeError();
   }
-  if (!response.body) {
+  if (!source.body) {
     return Buffer.alloc(0);
   }
-  const reader = response.body.getReader();
+  const reader = source.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
   for (;;) {
@@ -238,7 +250,7 @@ async function readCapped(response: Response, maxBytes: number): Promise<Buffer>
     total += value.byteLength;
     if (total > maxBytes) {
       await reader.cancel().catch(() => {});
-      throw new BlobTooLargeError();
+      throw new BodyTooLargeError();
     }
     chunks.push(value);
   }
@@ -282,12 +294,8 @@ export async function ingestBlobUpload(input: {
       declaredMime = response.headers.get('content-type') ?? '';
       buffer = await readCapped(response, maxBytes + FETCH_SIZE_MARGIN_BYTES);
     } catch (error) {
-      if (error instanceof BlobTooLargeError) {
-        return fail(
-          413,
-          `Ukuran terlalu besar, maks. ${maxUploadSizeMb} MB`,
-          'FILE_TOO_LARGE'
-        );
+      if (error instanceof BodyTooLargeError) {
+        return fileTooLarge(maxUploadSizeMb);
       }
       return fail(502, 'Gagal membaca file unggahan', 'BLOB_FETCH_ERROR');
     }

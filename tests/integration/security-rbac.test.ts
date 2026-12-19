@@ -299,6 +299,15 @@ describe('TC-010 upload content validation', () => {
     const body = await res.json();
     expect(body.error).toBe('Format tidak didukung, hanya PDF atau JPG');
   });
+
+  it('file over the configured limit -> 413', async () => {
+    const res = await call('POST', '/api/uploads', {
+      role: 'STAF_TU',
+      body: pdfForm(`besar-${RUN}.pdf`, Buffer.alloc(40 * 1024 * 1024)),
+    });
+    expect(res.status).toBe(413);
+    expect((await res.json()).code).toBe('FILE_TOO_LARGE');
+  });
 });
 
 describe('security headers', () => {

@@ -1,6 +1,9 @@
 // Idempotent production bootstrap: master data, default system settings and ONE admin
 // account (from BOOTSTRAP_ADMIN_* env). Never creates demo users. Safe to re-run.
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import bcrypt from 'bcryptjs';
+import { eq } from 'drizzle-orm';
 import { createDb, type Database } from './index';
 import {
   SEED_DEPARTMENTS,
@@ -37,10 +40,11 @@ export async function bootstrapDatabase(
   const passwordHash = await bcrypt.hash(admin.password, BOOTSTRAP_BCRYPT_COST);
 
   return database.transaction(async (tx) => {
+    // No conflict target: a department renamed only by case must also count as existing.
     await tx
       .insert(departments)
       .values([...SEED_DEPARTMENTS])
-      .onConflictDoNothing({ target: departments.name });
+      .onConflictDoNothing();
     await tx
       .insert(letterCategories)
       .values(
@@ -89,6 +93,21 @@ export async function bootstrapDatabase(
       .onConflictDoNothing({ target: users.email })
       .returning({ id: users.id });
 
+    if (inserted.length === 0) {
+      const [existing] = await tx
+        .select({ role: users.role })
+        .from(users)
+        .where(eq(users.email, admin.email))
+        .limit(1);
+      if (existing?.role !== 'ADMIN') {
+        // Throwing rolls back the whole bootstrap, so nothing is half-provisioned.
+        throw new Error(
+          `BOOTSTRAP_ADMIN_EMAIL ${admin.email} already belongs to a ${existing?.role ?? 'unknown'} account, so no admin was created. ` +
+            'Use a different email, or change that account to ADMIN first.'
+        );
+      }
+    }
+
     return { adminCreated: inserted.length > 0 };
   });
 }
@@ -108,7 +127,13 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((error: unknown) => {
-  console.error('[bootstrap] failed:', error instanceof Error ? error.message : error);
-  process.exitCode = 1;
-});
+const isCliEntrypoint = process.argv[1]
+  ? path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+  : false;
+
+if (isCliEntrypoint) {
+  main().catch((error: unknown) => {
+    console.error('[bootstrap] failed:', error instanceof Error ? error.message : error);
+    process.exitCode = 1;
+  });
+}
