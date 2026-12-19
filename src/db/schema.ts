@@ -1,4 +1,11 @@
-import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { sql } from "drizzle-orm";
+import {
+  index,
+  integer,
+  sqliteTable,
+  text,
+  uniqueIndex,
+} from "drizzle-orm/sqlite-core";
 
 export const DEFAULT_AI_DATE_PROMPT =
   "Baca halaman pertama surat dan temukan tanggal surat (bukan tanggal diterima atau tanggal cap). Kembalikan dalam format DD-MM-YYYY. Jika ada lebih dari satu tanggal, pilih yang berada di dekat nomor surat atau tanda tangan.";
@@ -54,19 +61,26 @@ export type BackupTrigger = (typeof backupTriggerEnum.enumValues)[number];
 export type BackupStatus = (typeof backupStatusEnum.enumValues)[number];
 export type BackupFrequency = (typeof backupFrequencyEnum.enumValues)[number];
 
-export const departments = sqliteTable("departments", {
-  id: text("id")
-    .primaryKey()
-    .$defaultFn(() => crypto.randomUUID()),
-  name: text("name").notNull().unique(),
-  picName: text("pic_name").notNull(),
-  createdAt: integer("created_at", { mode: "timestamp_ms" })
-    .$defaultFn(() => new Date())
-    .notNull(),
-  updatedAt: integer("updated_at", { mode: "timestamp_ms" })
-    .$defaultFn(() => new Date())
-    .notNull(),
-});
+export const departments = sqliteTable(
+  "departments",
+  {
+    id: text("id")
+      .primaryKey()
+      .$defaultFn(() => crypto.randomUUID()),
+    name: text("name").notNull().unique(),
+    picName: text("pic_name").notNull(),
+    createdAt: integer("created_at", { mode: "timestamp_ms" })
+      .$defaultFn(() => new Date())
+      .notNull(),
+    updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+      .$defaultFn(() => new Date())
+      .notNull(),
+  },
+  (table) => [
+    // Names that differ only by case are the same department (AdminConflictError -> 409).
+    uniqueIndex("departments_name_lower_unique").on(sql`lower(${table.name})`),
+  ],
+);
 
 export const users = sqliteTable("users", {
   id: text("id")

@@ -28,7 +28,13 @@ BOOTSTRAP_ADMIN_NAME='Nama Admin' \
 npm run db:bootstrap
 ```
 
-Bootstrap idempoten (data master + `system_settings` default + satu akun ADMIN). Jangan jalankan `npm run db:seed` di produksi (akun demo dengan kata sandi `Password123!`). Jangan simpan `BOOTSTRAP_*` di Vercel.
+Jalankan `db:migrate` sebelum setiap deploy yang membawa berkas baru di `drizzle/`. Migrasi `0001` membuat nama bagian unik tanpa membedakan huruf besar/kecil dan gagal bila datanya sudah ganda. Cek dulu; hasilnya harus kosong:
+
+```sql
+SELECT lower(name), count(*) FROM departments GROUP BY lower(name) HAVING count(*) > 1;
+```
+
+Bootstrap idempoten (data master + `system_settings` default + satu akun ADMIN). Jika `BOOTSTRAP_ADMIN_EMAIL` sudah dipakai akun non-ADMIN, bootstrap gagal (exit 1) tanpa mengubah apa pun. Jangan jalankan `npm run db:seed` di produksi (akun demo dengan kata sandi `Password123!`). Jangan simpan `BOOTSTRAP_*` di Vercel.
 
 ## 3. Project Vercel
 

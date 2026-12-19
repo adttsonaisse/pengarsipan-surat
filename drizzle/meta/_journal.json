@@ -8,6 +8,13 @@
       "when": 1797610591634,
       "tag": "0000_chemical_felicia_hardy",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1797649683741,
+      "tag": "0001_departments_name_lower_unique",
+      "breakpoints": true
     }
   ]
 }
