@@ -6,6 +6,7 @@ const mockDbSelect = vi.fn();
 const mockDbInsert = vi.fn();
 const mockDbDelete = vi.fn();
 const mockCookies = vi.fn();
+const mockIo = vi.fn();
 
 vi.mock('@/db', () => ({
   db: {
@@ -17,6 +18,10 @@ vi.mock('@/db', () => ({
 
 vi.mock('next/headers', () => ({
   cookies: () => mockCookies(),
+}));
+
+vi.mock('next/cache', () => ({
+  io: () => mockIo(),
 }));
 
 import {
@@ -186,6 +191,26 @@ describe('session validation & requireApiSession', () => {
 
     mockSelectResult([]);
     expect(await getSessionUserFromToken('unknown-token')).toBeNull();
+  });
+
+  it('waits for io() before validating the session so prefetch prerenders stop there', async () => {
+    let resolveIo = () => {};
+    mockIo.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        resolveIo = resolve;
+      })
+    );
+    mockCookies.mockResolvedValue({ get: () => ({ value: 'some-token' }) });
+    mockSelectResult([]);
+
+    const pending = getSessionUser();
+    await vi.waitFor(() => expect(mockIo).toHaveBeenCalledTimes(1));
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(mockDbSelect).not.toHaveBeenCalled();
+
+    resolveIo();
+    expect(await pending).toBeNull();
+    expect(mockDbSelect).toHaveBeenCalledTimes(1);
   });
 
   it('returns null gracefully when cookie store or DB throws unexpected errors', async () => {
