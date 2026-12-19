@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { eq, sql } from 'drizzle-orm';
+import { createDb } from '@/db';
 import { fileAssets, jobLocks, users } from '@/db/schema';
 import { acquireJobLock, releaseJobLock, LOCK_TTL_MS } from '@/lib/db/locks';
 import { withImmediateTx } from '@/lib/db/tx';
@@ -44,6 +45,19 @@ describe('job locks', () => {
     expect(typeof taken).toBe('string');
     expect(taken).not.toBe(stale);
     await ctx.db.delete(jobLocks);
+  });
+
+  it('is shared between app instances (separate clients on one database)', async () => {
+    const otherInstance = createDb(ctx.url);
+    try {
+      const token = await acquireJobLock(ctx.db, 'backup');
+      expect(await acquireJobLock(otherInstance, 'backup')).toBeNull();
+      await releaseJobLock(ctx.db, 'backup', token as string);
+      expect(await acquireJobLock(otherInstance, 'backup')).not.toBeNull();
+    } finally {
+      otherInstance.$client.close();
+      await ctx.db.delete(jobLocks);
+    }
   });
 
   it('only one of many parallel acquires wins', async () => {
@@ -135,7 +149,7 @@ describe('attach vs orphan cleanup (Review Focus #4)', () => {
         .returning();
       const storage = { delete: vi.fn(async () => {}) };
       await Promise.all([
-        cleanupOrphanedUploads(24, { db: ctx.db, storage }),
+        cleanupOrphanedUploads(24, { db: ctx.db, getStorage: () => storage }),
         withImmediateTx(ctx.db, async (tx) => {
           await tx.run(
             sql`UPDATE file_assets SET status='ATTACHED' WHERE id=${asset.id} AND status='PENDING'`

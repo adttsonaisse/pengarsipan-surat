@@ -5,26 +5,30 @@ import {
   buildStalePendingCondition,
   cleanupOrphanedUploads,
   type CleanupDeps,
-  type StaleAssetRow,
+  type StoredObject,
 } from '@/lib/upload/cleanup-orphans';
 
 const NOW = new Date('2026-12-17T12:00:00Z');
 
 function makeDeps(
-  rows: StaleAssetRow[],
-  over: Partial<CleanupDeps> = {}
+  rows: Array<{ id: string; storageKey: string }>,
+  over: Partial<CleanupDeps> = {},
+  storage = { delete: vi.fn<(key: string) => Promise<void>>(async () => {}) }
 ) {
   const deps = {
     now: () => NOW,
     findStalePending: vi.fn(async () => rows),
     deleteStalePending: vi.fn(
-      async (id: string) => rows.find((r) => r.id === id)?.storageKey ?? null
+      async (id: string): Promise<StoredObject | null> => {
+        const row = rows.find((r) => r.id === id);
+        return row ? { storageKey: row.storageKey, storageDriver: 'LOCAL' } : null;
+      }
     ),
     markOrphaned: vi.fn(async () => {}),
-    storage: { delete: vi.fn(async () => {}) },
+    getStorage: vi.fn(() => storage),
     ...over,
   };
-  return { deps: deps as typeof deps & CleanupDeps };
+  return { deps: deps as typeof deps & CleanupDeps, storage };
 }
 
 describe('buildStalePendingCondition', () => {
@@ -77,56 +81,53 @@ describe('buildStalePendingCondition', () => {
 describe('cleanupOrphanedUploads', () => {
   it('deletes the row first, then the storage object', async () => {
     const order: string[] = [];
-    const { deps } = makeDeps([{ id: 'a', storageKey: 'k/a' }], {
+    const { deps, storage } = makeDeps([{ id: 'a', storageKey: 'k/a' }], {
       deleteStalePending: vi.fn(async () => {
         order.push('row');
-        return 'k/a';
+        return { storageKey: 'k/a', storageDriver: 'LOCAL' as const };
       }),
-      storage: {
-        delete: vi.fn(async () => {
-          order.push('storage');
-        }),
-      },
+    });
+    storage.delete.mockImplementation(async () => {
+      order.push('storage');
     });
     expect(await cleanupOrphanedUploads(24, deps)).toEqual({ deletedCount: 1 });
     expect(deps.deleteStalePending).toHaveBeenCalledWith('a', new Date('2026-12-16T12:00:00Z'));
-    expect(deps.storage.delete).toHaveBeenCalledWith('k/a');
+    expect(storage.delete).toHaveBeenCalledWith('k/a');
     expect(order).toEqual(['row', 'storage']);
   });
 
   it('passes cutoff = now - maxAgeHours to the finder', async () => {
-    const { deps } = makeDeps([]);
+    const { deps, storage } = makeDeps([]);
     expect(await cleanupOrphanedUploads(24, deps)).toEqual({ deletedCount: 0 });
     expect(deps.findStalePending).toHaveBeenCalledWith(new Date('2026-12-16T12:00:00Z'));
-    expect(deps.storage.delete).not.toHaveBeenCalled();
+    expect(storage.delete).not.toHaveBeenCalled();
   });
 
   it('skips (no storage call, not counted) when the row is no longer stale PENDING', async () => {
-    const { deps } = makeDeps([{ id: 'a', storageKey: 'k/a' }], {
+    const { deps, storage } = makeDeps([{ id: 'a', storageKey: 'k/a' }], {
       deleteStalePending: vi.fn(async () => null),
     });
     expect(await cleanupOrphanedUploads(24, deps)).toEqual({ deletedCount: 0 });
-    expect(deps.storage.delete).not.toHaveBeenCalled();
+    expect(storage.delete).not.toHaveBeenCalled();
     expect(deps.markOrphaned).not.toHaveBeenCalled();
   });
 
   it('storage failure after the row delete: counted, logged with key, not thrown, continues', async () => {
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const { deps } = makeDeps(
+    const { deps, storage } = makeDeps(
       [
         { id: 'a', storageKey: 'k/a' },
         { id: 'b', storageKey: 'k/b' },
       ],
+      {},
       {
-        storage: {
-          delete: vi.fn(async (k: string) => {
-            if (k === 'k/a') throw new Error('boom');
-          }),
-        },
+        delete: vi.fn(async (k: string) => {
+          if (k === 'k/a') throw new Error('boom');
+        }),
       }
     );
     expect(await cleanupOrphanedUploads(24, deps)).toEqual({ deletedCount: 2 });
-    expect(deps.storage.delete).toHaveBeenCalledTimes(2);
+    expect(storage.delete).toHaveBeenCalledTimes(2);
     expect(spy.mock.calls.some((c) => String(c[0]).includes('k/a'))).toBe(true);
     expect(deps.markOrphaned).not.toHaveBeenCalled();
     spy.mockRestore();
@@ -134,13 +135,13 @@ describe('cleanupOrphanedUploads', () => {
 
   it('non-FK delete error: not counted, no storage call, not marked', async () => {
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const { deps } = makeDeps([{ id: 'a', storageKey: 'k/a' }], {
+    const { deps, storage } = makeDeps([{ id: 'a', storageKey: 'k/a' }], {
       deleteStalePending: vi.fn(async () => {
         throw new Error('connection reset');
       }),
     });
     expect(await cleanupOrphanedUploads(24, deps)).toEqual({ deletedCount: 0 });
-    expect(deps.storage.delete).not.toHaveBeenCalled();
+    expect(storage.delete).not.toHaveBeenCalled();
     expect(deps.markOrphaned).not.toHaveBeenCalled();
     spy.mockRestore();
   });
@@ -148,14 +149,14 @@ describe('cleanupOrphanedUploads', () => {
   it('FK violation: marks ORPHANED, does not count, no storage call', async () => {
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
     const fk = Object.assign(new Error('fk'), { code: 'SQLITE_CONSTRAINT_FOREIGNKEY' });
-    const { deps } = makeDeps([{ id: 'a', storageKey: 'k/a' }], {
+    const { deps, storage } = makeDeps([{ id: 'a', storageKey: 'k/a' }], {
       deleteStalePending: vi.fn(async () => {
         throw fk;
       }),
     });
     expect(await cleanupOrphanedUploads(24, deps)).toEqual({ deletedCount: 0 });
     expect(deps.markOrphaned).toHaveBeenCalledWith('a');
-    expect(deps.storage.delete).not.toHaveBeenCalled();
+    expect(storage.delete).not.toHaveBeenCalled();
     spy.mockRestore();
   });
 });
@@ -186,7 +187,7 @@ describe('cleanupOrphanedUploads (real SQLite)', () => {
       await mk('old-attached', 'ATTACHED', old);
       await mk('fresh-pending', 'PENDING', NOW);
       const storage = { delete: vi.fn(async () => {}) };
-      expect(await cleanupOrphanedUploads(24, { db: ctx.db, storage, now: () => NOW })).toEqual({
+      expect(await cleanupOrphanedUploads(24, { db: ctx.db, getStorage: () => storage, now: () => NOW })).toEqual({
         deletedCount: 1,
       });
       expect(storage.delete).toHaveBeenCalledTimes(1);
@@ -194,6 +195,45 @@ describe('cleanupOrphanedUploads (real SQLite)', () => {
       const left = await ctx.db.select({ k: fileAssets.storageKey }).from(fileAssets);
       expect(left.map((r) => r.k).sort()).toEqual(['fresh-pending', 'old-attached']);
     } finally {
+      await ctx.cleanup();
+    }
+  });
+
+  it("deletes each object through its own row's driver, whatever STORAGE_DRIVER is now", async () => {
+    vi.stubEnv('STORAGE_DRIVER', 'local');
+    const ctx = await createTestDb();
+    try {
+      const [user] = await ctx.db
+        .insert(users)
+        .values({ fullName: 'U', email: 'u@example.test', passwordHash: 'x', jobTitle: 'j', role: 'ADMIN' })
+        .returning();
+      for (const storageDriver of ['GDRIVE', 'LOCAL'] as const) {
+        await ctx.db.insert(fileAssets).values({
+          originalFilename: 'a.pdf',
+          mimeType: 'application/pdf',
+          originalSizeBytes: 1,
+          storedSizeBytes: 1,
+          storageDriver,
+          uploadedBy: user.id,
+          storageKey: `${storageDriver}-key`,
+          storagePath: 'p',
+          uploadedAt: new Date(NOW.getTime() - 48 * 3600_000),
+        });
+      }
+      const calls: string[] = [];
+      const result = await cleanupOrphanedUploads(24, {
+        db: ctx.db,
+        now: () => NOW,
+        getStorage: (driver) => ({
+          delete: async (key) => {
+            calls.push(`${driver}:${key}`);
+          },
+        }),
+      });
+      expect(result).toEqual({ deletedCount: 2 });
+      expect(calls.sort()).toEqual(['GDRIVE:GDRIVE-key', 'LOCAL:LOCAL-key']);
+    } finally {
+      vi.unstubAllEnvs();
       await ctx.cleanup();
     }
   });
