@@ -28,6 +28,9 @@ import {
 
 const execFile = promisify(execFileCallback);
 
+/** pg_dump writes to a file via `-f`, so captured stdout/stderr stays small. */
+const PG_TOOL_MAX_BUFFER_BYTES = 10 * 1024 * 1024;
+
 export const DEFAULT_BACKUP_PAGE_SIZE = 10;
 export const MAX_BACKUP_PAGE_SIZE = 100;
 const PG_DUMP_TIMEOUT_MS = 120_000;
@@ -326,7 +329,7 @@ function sanitizePgToolError(
     .trim();
 
   const finalMessage = cleanLines || `${toolName} gagal dijalankan`;
-  const wrapped = new Error(finalMessage, { cause: error });
+  const wrapped = new Error(finalMessage);
   if (err?.code !== undefined) {
     (wrapped as NodeJS.ErrnoException).code = String(err.code);
   }
@@ -374,7 +377,7 @@ export async function dumpDb(outPath: string): Promise<void> {
         outPath,
         databaseUrl,
       ],
-      { timeout: PG_DUMP_TIMEOUT_MS }
+      { timeout: PG_DUMP_TIMEOUT_MS, maxBuffer: PG_TOOL_MAX_BUFFER_BYTES }
     );
   } catch (error) {
     throw sanitizePgToolError(error, databaseUrl, 'pg_dump');
@@ -400,7 +403,7 @@ export async function restoreDb(inPath: string): Promise<void> {
         databaseUrl,
         inPath,
       ],
-      { timeout: PG_RESTORE_TIMEOUT_MS }
+      { timeout: PG_RESTORE_TIMEOUT_MS, maxBuffer: PG_TOOL_MAX_BUFFER_BYTES }
     );
   } catch (error) {
     throw sanitizePgToolError(error, databaseUrl, 'pg_restore');

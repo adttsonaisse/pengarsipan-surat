@@ -624,6 +624,7 @@ export function UploadModal() {
               multiple
               accept=".pdf,.jpg,.jpeg,application/pdf,image/jpeg"
               onChange={handleFileInputChange}
+              tabIndex={-1}
               className="sr-only"
             />
             <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-xl bg-[#eef2ff] text-[#4f46e5]">

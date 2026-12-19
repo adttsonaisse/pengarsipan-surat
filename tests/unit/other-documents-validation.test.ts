@@ -29,6 +29,7 @@ import {
 } from '@/components/archive/doc-type-matcher';
 import {
   createOtherDocumentSchema,
+  listOtherDocuments,
   parseOtherDocumentFilterParams,
   updateOtherDocumentSchema,
 } from '@/lib/archive/other-documents';
@@ -1025,5 +1026,57 @@ describe('Other Documents API Routes', () => {
       expect(res.status).toBe(409);
       expect(mockRecordAuditLog).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe('listOtherDocuments page clamping', () => {
+  beforeEach(() => {
+    mockDbSelect.mockReset();
+  });
+
+  function queueSelects(total: number) {
+    mockDbSelect.mockReturnValueOnce({
+      from: vi.fn().mockReturnValue({
+        where: vi.fn().mockResolvedValue([{ count: total }]),
+      }),
+    });
+    mockDbSelect.mockReturnValueOnce({
+      from: vi.fn().mockReturnValue({
+        where: vi.fn().mockResolvedValue([{ count: total }]),
+      }),
+    });
+    const offset = vi.fn().mockResolvedValue([]);
+    mockDbSelect.mockReturnValueOnce({
+      from: vi.fn().mockReturnValue({
+        innerJoin: vi.fn().mockReturnValue({
+          innerJoin: vi.fn().mockReturnValue({
+            where: vi.fn().mockReturnValue({
+              orderBy: vi.fn().mockReturnValue({
+                limit: vi.fn().mockReturnValue({ offset }),
+              }),
+            }),
+          }),
+        }),
+      }),
+    });
+    return offset;
+  }
+
+  it('clamps a page beyond totalPages to the last page', async () => {
+    const offset = queueSelects(25);
+    const result = await listOtherDocuments({ page: 99, pageSize: 10 });
+    expect(result.page).toBe(3);
+    expect(offset).toHaveBeenCalledWith(20);
+  });
+
+  it('still rejects page < 1 via validation', async () => {
+    await expect(listOtherDocuments({ page: 0, pageSize: 10 })).rejects.toThrow();
+  });
+
+  it('reports page 1 for an empty result set', async () => {
+    queueSelects(0);
+    const result = await listOtherDocuments({ page: 7, pageSize: 10 });
+    expect(result.page).toBe(1);
+    expect(result.items).toEqual([]);
   });
 });

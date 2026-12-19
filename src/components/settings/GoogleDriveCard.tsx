@@ -411,7 +411,7 @@ export function GoogleDriveCard({
             aria-hidden="true"
           />
           <p className="leading-relaxed">
-            Mode penyimpanan lokal aktif (<span className="font-mono font-semibold">STORAGE_DRIVER=local</span>). Integrasi Google Drive OAuth belum terhubung, sementara unggah dan pemantauan kuota tetap berjalan menggunakan direktori lokal.
+            Mode penyimpanan lokal server aktif. Integrasi Google Drive OAuth belum terhubung, sementara unggah dan pemantauan kuota tetap berjalan menggunakan direktori lokal.
           </p>
         </div>
       )}

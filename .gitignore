@@ -33,6 +33,7 @@ yarn-error.log*
 # env files (can opt-in for committing if needed)
 .env*
 !.env.example
+!.env.production.example
 
 # local scratch, storage & superpowers SDD workspace
 /.superpowers/
@@ -45,3 +46,11 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# playwright e2e
+/.e2e-storage/
+/playwright-report/
+/test-results/
+
+# worker/migrator bundles
+/dist/

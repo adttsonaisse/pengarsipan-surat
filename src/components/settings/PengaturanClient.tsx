@@ -365,6 +365,8 @@ export function PengaturanClient({
         <button
           type="button"
           role="tab"
+          id="pengaturan-tab-system"
+          aria-controls="pengaturan-panel-system"
           aria-selected={activeTab === 'system'}
           onClick={() => handleTabChange('system')}
           className={`inline-flex cursor-pointer items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold transition-colors ${
@@ -380,6 +382,8 @@ export function PengaturanClient({
         <button
           type="button"
           role="tab"
+          id="pengaturan-tab-users"
+          aria-controls="pengaturan-panel-users"
           aria-selected={activeTab === 'users'}
           onClick={() => handleTabChange('users')}
           className={`inline-flex cursor-pointer items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold transition-colors ${
@@ -422,7 +426,13 @@ export function PengaturanClient({
       )}
 
       {activeTab === 'system' ? (
-        <div role="tabpanel" aria-label="Konfigurasi Sistem" className="space-y-5">
+        <div
+          role="tabpanel"
+          id="pengaturan-panel-system"
+          aria-labelledby="pengaturan-tab-system"
+          tabIndex={0}
+          className="space-y-5"
+        >
           <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
             <div className="lg:col-span-5">
               <UploadLimitCard
@@ -516,7 +526,12 @@ export function PengaturanClient({
           />
         </div>
       ) : (
-        <div role="tabpanel" aria-label="Pengguna & Bagian">
+        <div
+          role="tabpanel"
+          id="pengaturan-panel-users"
+          aria-labelledby="pengaturan-tab-users"
+          tabIndex={0}
+        >
           <UsersAndDepartmentsPanel
             currentUserId={currentUserId}
             initialUsers={initialUsers}

@@ -607,10 +607,13 @@ export async function listLetters(filter: LetterFilterInput): Promise<{
       items: [],
       total: 0,
       counts: { masuk, keluar },
-      page: normalized.page,
+      page: 1,
       pageSize: normalized.pageSize,
     };
   }
+
+  const totalPages = Math.max(1, Math.ceil(total / normalized.pageSize));
+  const page = Math.min(Math.max(1, normalized.page), totalPages);
 
   const rows = await db
     .select(letterListSelection)
@@ -620,7 +623,7 @@ export async function listLetters(filter: LetterFilterInput): Promise<{
     .where(whereClause)
     .orderBy(desc(letters.recordedAt), desc(letters.id))
     .limit(normalized.pageSize)
-    .offset((normalized.page - 1) * normalized.pageSize);
+    .offset((page - 1) * normalized.pageSize);
 
   const statusMap = await fetchDispositionStatusMap(rows.map((row) => row.id));
   const items = rows.map((row) => mapJoinedRowToListItem(row, statusMap));
@@ -629,7 +632,7 @@ export async function listLetters(filter: LetterFilterInput): Promise<{
     items,
     total,
     counts: { masuk, keluar },
-    page: normalized.page,
+    page,
     pageSize: normalized.pageSize,
   };
 }

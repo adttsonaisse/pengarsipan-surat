@@ -13,36 +13,14 @@ import {
   users,
 } from './schema';
 import { normalizeLabel } from '../lib/normalize';
+import {
+  SEED_DEPARTMENTS,
+  SEED_DOCUMENT_TYPES,
+  SEED_LETTER_CATEGORIES,
+} from './master-data';
 
 const DEFAULT_SEED_PASSWORD = 'Password123!';
 const BCRYPT_COST = 10;
-
-const SEED_DEPARTMENTS = [
-  { name: 'Bagian Kepegawaian', picName: 'Siti Rahma' },
-  { name: 'Bagian Keuangan', picName: 'Dedi Pratama' },
-  { name: 'Bagian Umum', picName: 'Budi Santoso' },
-  { name: 'Bagian Perencanaan', picName: 'Hendro Wijaya' },
-  { name: 'Kepala Sub Bagian TU', picName: 'Agus Salim' },
-] as const;
-
-const SEED_LETTER_CATEGORIES = [
-  'SK',
-  'Notulen',
-  'Nota Dinas',
-  'Undangan',
-  'Surat Tugas',
-  'Surat Edaran',
-  'Laporan',
-] as const;
-
-const SEED_DOCUMENT_TYPES = [
-  { name: 'Proposal', badgeColor: 'indigo' },
-  { name: 'Laporan', badgeColor: 'blue' },
-  { name: 'SOP', badgeColor: 'emerald' },
-  { name: 'Kontrak', badgeColor: 'amber' },
-  { name: 'Notulen Internal', badgeColor: 'purple' },
-  { name: 'Lainnya', badgeColor: 'slate' },
-] as const;
 
 function loadEnvIfNeeded(): void {
   if (process.env.DATABASE_URL?.trim()) {

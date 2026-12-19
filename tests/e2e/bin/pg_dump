@@ -1,0 +1,25 @@
+#!/bin/sh
+# E2E wrapper: the host has no pg_dump, so run it inside the compose postgres
+# container and stream the dump to the host path given via `-f <outPath>`.
+REPO_DIR="$(cd "$(dirname "$0")/../../.." && pwd)"
+out=""
+n=$#
+i=0
+# Rebuild argv without "-f <path>" (rotate through the positional params).
+while [ "$i" -lt "$n" ]; do
+  a="$1"
+  shift
+  i=$((i + 1))
+  if [ "$a" = "-f" ]; then
+    out="$1"
+    shift
+    i=$((i + 1))
+    continue
+  fi
+  set -- "$@" "$a"
+done
+if [ -z "$out" ]; then
+  echo "pg_dump wrapper: missing -f <outPath>" >&2
+  exit 2
+fi
+exec docker compose -f "$REPO_DIR/docker-compose.yml" exec -T postgres pg_dump "$@" > "$out"
