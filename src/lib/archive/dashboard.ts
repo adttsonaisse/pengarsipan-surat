@@ -1,12 +1,20 @@
 import { and, desc, eq, gte, isNull, lt, sql } from 'drizzle-orm';
 import { db } from '@/db';
 import {
+  backupJobs,
   fileAssets,
   letterCategories,
   letters,
   otherDocuments,
+  type BackupStatus,
+  type BackupTrigger,
   type LetterType,
 } from '@/db/schema';
+import type { SessionUser } from '@/lib/auth/session';
+import {
+  listRecentActionableDispositions,
+  type ActionableDispositionItem,
+} from '@/lib/dispositions/service';
 
 export type IndonesianGreeting =
   | 'Selamat pagi'
@@ -34,6 +42,17 @@ export type LetterSummary = {
   };
 };
 
+export type LatestBackupSummary = {
+  id: string;
+  triggerType: BackupTrigger;
+  status: BackupStatus;
+  totalFiles: number;
+  totalSizeBytes: number;
+  errorMessage: string | null;
+  startedAt: string;
+  finishedAt: string | null;
+};
+
 export type DashboardSummary = {
   kpis: {
     totalLetters: number;
@@ -43,6 +62,11 @@ export type DashboardSummary = {
   latestMasuk: LetterSummary | null;
   latestKeluar: LetterSummary | null;
   recentLetters: LetterSummary[];
+  actionableDispositions: {
+    totalActionable: number;
+    items: ActionableDispositionItem[];
+  };
+  latestBackup: LatestBackupSummary | null;
 };
 
 const HONORIFIC_PREFIXES = new Set([
@@ -204,12 +228,15 @@ function mapLetterSummary(row: JoinedLetterSummaryRow): LetterSummary {
 }
 
 /**
- * Loads Dashboard KPIs, latest Surat Masuk / Surat Keluar, and top 5 recent letters,
- * strictly filtering out soft-deleted (`deleted_at IS NOT NULL`) records (`FR-003`, Review Focus #4).
+ * Loads Dashboard KPIs, latest Surat Masuk / Surat Keluar, top 5 recent letters,
+ * RBAC-scoped actionable dispositions, and latest backup job status (`FR-003`, `FR-004`).
  */
 export async function getDashboardSummary(
-  now: Date = new Date()
+  userOrNow?: SessionUser | Date,
+  maybeNow?: Date
 ): Promise<DashboardSummary> {
+  const user = userOrNow instanceof Date ? undefined : userOrNow;
+  const now = userOrNow instanceof Date ? userOrNow : (maybeNow ?? new Date());
   const { monthStart, nextMonthStart } = getJakartaMonthBounds(now);
 
   const [
@@ -219,6 +246,8 @@ export async function getDashboardSummary(
     latestMasukRows,
     latestKeluarRows,
     recentLetterRows,
+    latestBackupRows,
+    actionableDispositions,
   ] = await Promise.all([
     db
       .select({ count: sql<number>`count(*)::int` })
@@ -262,7 +291,26 @@ export async function getDashboardSummary(
       .where(isNull(letters.deletedAt))
       .orderBy(desc(letters.recordedAt), desc(letters.id))
       .limit(5),
+    db
+      .select({
+        id: backupJobs.id,
+        triggerType: backupJobs.triggerType,
+        status: backupJobs.status,
+        totalFiles: backupJobs.totalFiles,
+        totalSizeBytes: backupJobs.totalSizeBytes,
+        errorMessage: backupJobs.errorMessage,
+        startedAt: backupJobs.startedAt,
+        finishedAt: backupJobs.finishedAt,
+      })
+      .from(backupJobs)
+      .orderBy(desc(backupJobs.startedAt), desc(backupJobs.id))
+      .limit(1),
+    user
+      ? listRecentActionableDispositions(user, 2)
+      : Promise.resolve({ totalActionable: 0, items: [] }),
   ]);
+
+  const latestBackupRow = latestBackupRows[0];
 
   return {
     kpis: {
@@ -277,5 +325,20 @@ export async function getDashboardSummary(
       ? mapLetterSummary(latestKeluarRows[0])
       : null,
     recentLetters: recentLetterRows.map(mapLetterSummary),
+    actionableDispositions,
+    latestBackup: latestBackupRow
+      ? {
+          id: latestBackupRow.id,
+          triggerType: latestBackupRow.triggerType,
+          status: latestBackupRow.status,
+          totalFiles: Number(latestBackupRow.totalFiles ?? 0),
+          totalSizeBytes: Number(latestBackupRow.totalSizeBytes ?? 0),
+          errorMessage: latestBackupRow.errorMessage ?? null,
+          startedAt: toIsoString(latestBackupRow.startedAt),
+          finishedAt: latestBackupRow.finishedAt
+            ? toIsoString(latestBackupRow.finishedAt)
+            : null,
+        }
+      : null,
   };
 }

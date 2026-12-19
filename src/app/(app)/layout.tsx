@@ -1,13 +1,10 @@
 import { Suspense, type ReactNode } from 'react';
 import { redirect } from 'next/navigation';
-import { and, count, eq, inArray } from 'drizzle-orm';
+import { and, count, eq } from 'drizzle-orm';
 import { db } from '@/db';
-import {
-  dispositionRecipients,
-  notifications,
-  systemSettings,
-} from '@/db/schema';
+import { notifications, systemSettings } from '@/db/schema';
 import { getSessionUser, type SessionUser } from '@/lib/auth/session';
+import { getUnreadDispositionCount } from '@/lib/dispositions/service';
 import { AppShell } from '@/components/shell/AppShell';
 
 type ShellMetadata = {
@@ -24,48 +21,31 @@ const DEFAULT_SHELL_METADATA: ShellMetadata = {
 
 async function loadShellMetadata(user: SessionUser): Promise<ShellMetadata> {
   try {
-    const [settingsRow] = await db
-      .select({ maxUploadSizeMb: systemSettings.maxUploadSizeMb })
-      .from(systemSettings)
-      .where(eq(systemSettings.id, 'default'))
-      .limit(1);
+    const [settingsRows, unreadDispositionCount, notifRows] = await Promise.all([
+      db
+        .select({ maxUploadSizeMb: systemSettings.maxUploadSizeMb })
+        .from(systemSettings)
+        .where(eq(systemSettings.id, 'default'))
+        .limit(1),
+      getUnreadDispositionCount(user),
+      db
+        .select({ value: count() })
+        .from(notifications)
+        .where(
+          and(eq(notifications.userId, user.id), eq(notifications.isRead, false))
+        ),
+    ]);
 
+    const settingsRow = settingsRows[0];
     const maxUploadSizeMb =
       settingsRow?.maxUploadSizeMb && settingsRow.maxUploadSizeMb > 0
         ? settingsRow.maxUploadSizeMb
         : DEFAULT_SHELL_METADATA.maxUploadSizeMb;
 
-    let unreadDispositionCount = 0;
-    if (user.role !== 'BAGIAN' || user.departmentId) {
-      const dispositionFilter =
-        user.role === 'BAGIAN' && user.departmentId
-          ? and(
-              inArray(dispositionRecipients.status, [
-                'BELUM_DIBACA',
-                'DIPROSES',
-              ]),
-              eq(dispositionRecipients.departmentId, user.departmentId)
-            )
-          : inArray(dispositionRecipients.status, ['BELUM_DIBACA', 'DIPROSES']);
-
-      const [dispRow] = await db
-        .select({ value: count() })
-        .from(dispositionRecipients)
-        .where(dispositionFilter);
-      unreadDispositionCount = Number(dispRow?.value ?? 0);
-    }
-
-    const [notifRow] = await db
-      .select({ value: count() })
-      .from(notifications)
-      .where(
-        and(eq(notifications.userId, user.id), eq(notifications.isRead, false))
-      );
-
     return {
       maxUploadSizeMb,
       unreadDispositionCount,
-      unreadNotificationCount: Number(notifRow?.value ?? 0),
+      unreadNotificationCount: Number(notifRows[0]?.value ?? 0),
     };
   } catch {
     return DEFAULT_SHELL_METADATA;
