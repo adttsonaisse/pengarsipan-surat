@@ -1,4 +1,5 @@
 import { and, eq, gt } from 'drizzle-orm';
+import { io } from 'next/cache';
 import { cookies } from 'next/headers';
 import { unstable_rethrow } from 'next/navigation';
 import { db } from '@/db';
@@ -148,6 +149,9 @@ export async function getSessionUser(): Promise<SessionUser | null> {
   try {
     const cookieStore = await cookies();
     const rawToken = cookieStore.get(SESSION_COOKIE_NAME)?.value;
+    // Link prefetches (`partialPrefetching`) resolve cookies() while prerendering, so without
+    // this the session lookup would run there and fail on its `new Date()` expiry check.
+    await io();
     return await getSessionUserFromToken(rawToken);
   } catch (error) {
     unstable_rethrow(error);
