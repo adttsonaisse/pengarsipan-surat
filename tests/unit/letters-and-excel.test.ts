@@ -782,9 +782,7 @@ describe('Letters & Export API Routes', () => {
           .mockReturnValueOnce({
             from: vi.fn().mockReturnValue({
               where: vi.fn().mockReturnValue({
-                limit: vi.fn().mockReturnValue({
-                  for: forLock,
-                }),
+                limit: forLock,
               }),
             }),
           })
@@ -855,7 +853,7 @@ describe('Letters & Export API Routes', () => {
         );
 
         expect(res.status).toBe(200);
-        expect(forLock).toHaveBeenCalledWith('update');
+        expect(forLock).toHaveBeenCalledTimes(1);
         const body = await res.json();
         expect(body.letter.recordedAt).toBe(originalRecordedAt.toISOString());
         expect(setCalls[0]).toEqual({ status: 'ATTACHED' });
@@ -951,14 +949,12 @@ describe('Letters & Export API Routes', () => {
             .mockReturnValueOnce({
               from: vi.fn().mockReturnValue({
                 where: vi.fn().mockReturnValue({
-                  limit: vi.fn().mockReturnValue({
-                    for: vi.fn().mockResolvedValue([
+                  limit: vi.fn().mockResolvedValue([
                       {
                         id: LETTER_ID,
                         fileAssetId: FILE_ASSET_ID,
                       },
                     ]),
-                  }),
                 }),
               }),
             })
@@ -1001,14 +997,12 @@ describe('Letters & Export API Routes', () => {
         .mockReturnValueOnce({
           from: vi.fn().mockReturnValue({
             where: vi.fn().mockReturnValue({
-              limit: vi.fn().mockReturnValue({
-                for: vi.fn().mockResolvedValue([
+              limit: vi.fn().mockResolvedValue([
                   {
                     id: LETTER_ID,
                     fileAssetId: FILE_ASSET_ID,
                   },
                 ]),
-              }),
             }),
           }),
         })
@@ -1107,14 +1101,12 @@ describe('Letters & Export API Routes', () => {
         .mockReturnValueOnce({
           from: vi.fn().mockReturnValue({
             where: vi.fn().mockReturnValue({
-              limit: vi.fn().mockReturnValue({
-                for: vi.fn().mockResolvedValue([
+              limit: vi.fn().mockResolvedValue([
                   {
                     id: LETTER_ID,
                     fileAssetId: FILE_ASSET_ID,
                   },
                 ]),
-              }),
             }),
           }),
         })

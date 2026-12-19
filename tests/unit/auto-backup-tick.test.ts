@@ -38,11 +38,11 @@ describe('runAutoBackupTick', () => {
     expect(runBackup).toHaveBeenCalledOnce();
   });
 
-  it('does not run on missing settings row before the default backup time', async () => {
+  it('does not run on missing settings row when the latest default occurrence already ran', async () => {
     const runBackup = vi.fn(async () => {});
     const ran = await runAutoBackupTick(new Date('2026-12-17T01:00:00+07:00'), {
       loadSettings: async () => null,
-      loadLastOtomatisStartedAt: async () => null,
+      loadLastOtomatisStartedAt: async () => new Date('2026-12-16T02:00:30+07:00'),
       runBackup,
     });
     expect(ran).toBe(false);

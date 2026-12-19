@@ -1,4 +1,5 @@
 import { execFile as execFileCallback } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -59,6 +60,20 @@ function isBinaryLaunchError(error: unknown): boolean {
   }
   const code = (error as NodeJS.ErrnoException).code;
   return typeof code === 'string' && GS_LAUNCH_ERROR_CODES.has(code);
+}
+
+/**
+ * Whether server-side PDF compression runs. `PDF_COMPRESSION=off|ghostscript` wins;
+ * otherwise Ghostscript is used only when the binary exists (it does not on Vercel).
+ */
+export function isPdfCompressionEnabled(): boolean {
+  const setting = process.env.PDF_COMPRESSION?.trim().toLowerCase();
+  if (setting === 'off') return false;
+  if (setting === 'ghostscript') return true;
+  return existsSync(
+    /*turbopackIgnore: true*/ process.env.GS_BINARY_PATH?.trim() ||
+      DEFAULT_GS_BINARY_PATH
+  );
 }
 
 /**

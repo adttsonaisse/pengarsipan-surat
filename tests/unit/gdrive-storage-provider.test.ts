@@ -217,6 +217,34 @@ describe('GDriveStorageProvider & getStorageProvider', () => {
     expect(mockFilesDelete).toHaveBeenCalledWith({ fileId: 'file-123' });
   });
 
+  it('streams a Drive file (alt=media, stream response) without buffering and reports size/mime', async () => {
+    mockSettingsRow({
+      id: 'default',
+      gdriveConnected: true,
+      gdriveAccountEmail: 'arsip@instansi.go.id',
+      gdriveRootFolder: '/e-Arsip',
+      gdriveRefreshTokenEnc: encryptSecret('refresh-secret'),
+      gdriveAccessTokenEnc: encryptSecret('valid-access'),
+      gdriveTokenExpiresAt: new Date(Date.now() + 3600_000),
+    });
+    mockFilesGet
+      .mockResolvedValueOnce({
+        data: { id: 'file-123', mimeType: 'application/pdf', size: '13' },
+      })
+      .mockResolvedValueOnce({ data: Readable.from([Buffer.from('%PDF-1.4 data')]) });
+
+    const provider = new GDriveStorageProvider();
+    const result = await provider.downloadStream('file-123');
+    expect(mockFilesGet).toHaveBeenLastCalledWith(
+      { fileId: 'file-123', alt: 'media' },
+      { responseType: 'stream' }
+    );
+    expect(result.mimeType).toBe('application/pdf');
+    expect(result.size).toBe(13);
+    expect(result.stream).toBeInstanceOf(ReadableStream);
+    expect(await new Response(result.stream).text()).toBe('%PDF-1.4 data');
+  });
+
   it('caches quota metrics into systemSettings on getQuota()', async () => {
     const updateWhere = vi.fn().mockResolvedValue(undefined);
     const updateSet = vi.fn().mockReturnValue({ where: updateWhere });

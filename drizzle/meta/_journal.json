@@ -1,12 +1,12 @@
 {
   "version": "7",
-  "dialect": "postgresql",
+  "dialect": "sqlite",
   "entries": [
     {
       "idx": 0,
-      "version": "7",
-      "when": 1797523047901,
-      "tag": "0000_red_the_renegades",
+      "version": "6",
+      "when": 1797610591634,
+      "tag": "0000_chemical_felicia_hardy",
       "breakpoints": true
     }
   ]

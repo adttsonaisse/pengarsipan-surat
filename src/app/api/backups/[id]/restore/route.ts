@@ -6,10 +6,11 @@ import {
   restoreFromBackup,
 } from '@/lib/backup/engine';
 import {
-  RestoreRollbackFailedError,
   RestoreRolledBackError,
 } from '@/lib/backup/restore-flow';
 import { isValidUuid } from '@/lib/upload/file-route-helpers';
+
+export const maxDuration = 300;
 
 export async function POST(
   request: NextRequest,
@@ -69,17 +70,6 @@ export async function POST(
         {
           error: error.message,
           rolledBack: true,
-          preRestoreBackupId: error.preRestoreBackupId,
-        },
-        { status: 500 }
-      );
-    }
-
-    if (error instanceof RestoreRollbackFailedError) {
-      return NextResponse.json(
-        {
-          error: error.message,
-          rolledBack: false,
           preRestoreBackupId: error.preRestoreBackupId,
         },
         { status: 500 }

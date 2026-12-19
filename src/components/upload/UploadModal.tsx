@@ -27,6 +27,7 @@ import {
   type UploadItemStatus,
 } from './batch-summary';
 import { useUploadModal } from './UploadModalContext';
+import { pdfCompressionNote, uploadFile } from './upload-file';
 
 type UploadErrorCode =
   | 'INVALID_FORMAT'
@@ -129,6 +130,9 @@ export function UploadModal() {
     closeUploadModal,
     setUploadedQueue,
     maxUploadSizeMb,
+    uploadTransport,
+    pdfCompressionEnabled,
+    userId,
   } = useUploadModal();
 
   const [entries, setEntries] = useState<QueueEntry[]>([]);
@@ -174,11 +178,14 @@ export function UploadModal() {
       const controller = new AbortController();
       activeControllersRef.current.set(localId, controller);
 
-      const initialStatus: UploadItemStatus = isPdf
-        ? 'compressing'
-        : 'uploading';
-      const startProgress = isPdf ? 14 : 28;
-      const maxSimulated = isPdf ? 90 : 88;
+      // With Blob transport the browser first uploads the raw file (real progress), then the
+      // server ingests it. Compression only shows when it actually runs on the server.
+      const isBlob = uploadTransport === 'blob';
+      const showCompressing = isPdf && pdfCompressionEnabled;
+      const initialStatus: UploadItemStatus =
+        showCompressing && !isBlob ? 'compressing' : 'uploading';
+      const startProgress = isBlob ? 2 : showCompressing ? 14 : 28;
+      const maxSimulated = isBlob ? 92 : showCompressing ? 90 : 88;
 
       setEntries((prev) =>
         prev.map((item) =>
@@ -194,36 +201,64 @@ export function UploadModal() {
         )
       );
 
-      const intervalId = window.setInterval(() => {
-        setEntries((prev) =>
-          prev.map((item) => {
-            if (item.localId !== localId) {
-              return item;
-            }
-            if (item.progress >= maxSimulated) {
-              return item;
-            }
-            const step = Math.max(
-              1,
-              Math.round((maxSimulated + 2 - item.progress) * 0.14)
-            );
-            return {
-              ...item,
-              progress: Math.min(maxSimulated, item.progress + step),
-            };
-          })
-        );
-      }, PROGRESS_INTERVAL_MS);
-      activeIntervalsRef.current.set(localId, intervalId);
+      const startSimulatedProgress = () => {
+        const intervalId = window.setInterval(() => {
+          setEntries((prev) =>
+            prev.map((item) => {
+              if (item.localId !== localId) {
+                return item;
+              }
+              if (item.progress >= maxSimulated) {
+                return item;
+              }
+              const step = Math.max(
+                1,
+                Math.round((maxSimulated + 2 - item.progress) * 0.14)
+              );
+              return {
+                ...item,
+                progress: Math.min(maxSimulated, item.progress + step),
+              };
+            })
+          );
+        }, PROGRESS_INTERVAL_MS);
+        activeIntervalsRef.current.set(localId, intervalId);
+      };
+
+      if (!isBlob) {
+        startSimulatedProgress();
+      }
 
       try {
-        const formData = new FormData();
-        formData.append('file', file);
-
-        const response = await fetch('/api/uploads', {
-          method: 'POST',
-          body: formData,
+        const response = await uploadFile(file, {
+          transport: uploadTransport,
+          userId,
+          maxUploadSizeMb,
           signal: controller.signal,
+          onTransferProgress: (percentage) => {
+            const mapped = 2 + Math.round(percentage * 0.68);
+            setEntries((prev) =>
+              prev.map((item) =>
+                item.localId === localId
+                  ? { ...item, progress: Math.max(item.progress, mapped) }
+                  : item
+              )
+            );
+          },
+          onServerPhase: () => {
+            setEntries((prev) =>
+              prev.map((item) =>
+                item.localId === localId
+                  ? {
+                      ...item,
+                      status: showCompressing ? 'compressing' : 'uploading',
+                      progress: Math.max(item.progress, 72),
+                    }
+                  : item
+              )
+            );
+            startSimulatedProgress();
+          },
         });
 
         const payload = (await response.json().catch(() => null)) as {
@@ -315,7 +350,13 @@ export function UploadModal() {
         pumpQueueRef.current();
       }
     },
-    [clearEntryTimers]
+    [
+      clearEntryTimers,
+      uploadTransport,
+      pdfCompressionEnabled,
+      userId,
+      maxUploadSizeMb,
+    ]
   );
 
   const pumpQueue = useCallback(() => {
@@ -640,7 +681,7 @@ export function UploadModal() {
               Format didukung: <span className="font-semibold">PDF</span>,{' '}
               <span className="font-semibold">JPG</span> · Maks.{' '}
               <span className="font-semibold">{maxUploadSizeMb} MB</span> per
-              file (PDF dikompres otomatis)
+              file ({pdfCompressionNote(pdfCompressionEnabled)})
             </p>
           </div>
 

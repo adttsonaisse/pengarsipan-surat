@@ -6,6 +6,8 @@ import {
   runBackupJob,
 } from '@/lib/backup/engine';
 
+export const maxDuration = 300;
+
 export async function POST() {
   const auth = await requireApiSession(['ADMIN']);
   if ('response' in auth) {

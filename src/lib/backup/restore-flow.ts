@@ -1,3 +1,5 @@
+import { BackupValidationError } from './errors';
+
 export type PreRestoreSnapshot = {
   id: string;
   buffer: Buffer;
@@ -6,7 +8,7 @@ export type PreRestoreSnapshot = {
 export type RestoreSequenceInput = {
   createPreRestoreSnapshot: () => Promise<PreRestoreSnapshot>;
   downloadTargetBackup: () => Promise<Buffer>;
-  applyDump: (dumpBuffer: Buffer) => Promise<void>;
+  applySnapshot: (snapshotBuffer: Buffer) => Promise<void>;
 };
 
 export type RestoreSequenceResult = {
@@ -14,7 +16,8 @@ export type RestoreSequenceResult = {
 };
 
 /**
- * Error thrown when target restore fails and the database has been rolled back to the pre-restore snapshot.
+ * Error thrown when applying the target snapshot failed. restoreSnapshot is one atomic transaction,
+ * so the database is exactly as it was before the attempt; the PRE_RESTORE snapshot is kept for reference.
  */
 export class RestoreRolledBackError extends Error {
   readonly preRestoreBackupId: string;
@@ -31,24 +34,10 @@ export class RestoreRolledBackError extends Error {
 }
 
 /**
- * Error thrown when both target restore and automatic pre-restore rollback fail.
- */
-export class RestoreRollbackFailedError extends Error {
-  readonly preRestoreBackupId: string;
-
-  constructor(
-    message = 'Restore gagal dan rollback ke snapshot pra-restore juga gagal',
-    preRestoreBackupId = '',
-    options?: { cause?: unknown }
-  ) {
-    super(message, options);
-    this.name = 'RestoreRollbackFailedError';
-    this.preRestoreBackupId = preRestoreBackupId;
-  }
-}
-
-/**
- * Executes the ordered restore flow: pre-restore snapshot, target download, apply dump, and automatic rollback on failure.
+ * Executes the ordered restore flow: pre-restore snapshot, target download, apply snapshot.
+ * A failed apply needs no compensating action (the apply is atomic and leaves the database
+ * untouched), and re-applying the pre-restore snapshot would discard writes made by others in
+ * the meantime. Validation errors on the target snapshot are rethrown as-is.
  */
 export async function executeRestoreSequence(
   input: RestoreSequenceInput
@@ -57,19 +46,10 @@ export async function executeRestoreSequence(
   const targetBuffer = await input.downloadTargetBackup();
 
   try {
-    await input.applyDump(targetBuffer);
+    await input.applySnapshot(targetBuffer);
     return { preRestoreBackupId: preSnapshot.id };
   } catch (restoreError) {
-    try {
-      await input.applyDump(preSnapshot.buffer);
-    } catch (rollbackError) {
-      throw new RestoreRollbackFailedError(
-        'Restore gagal dan rollback ke snapshot pra-restore juga gagal',
-        preSnapshot.id,
-        { cause: rollbackError }
-      );
-    }
-
+    if (restoreError instanceof BackupValidationError) throw restoreError;
     throw new RestoreRolledBackError(
       'Restore gagal dan database telah dikembalikan ke snapshot pra-restore',
       preSnapshot.id,

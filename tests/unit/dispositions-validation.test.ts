@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import type { SQL } from 'drizzle-orm';
-import { PgDialect } from 'drizzle-orm/pg-core';
+import { SQLiteSyncDialect } from 'drizzle-orm/sqlite-core';
 import type { SessionUser } from '@/lib/auth/session';
 
 const mockRequireApiSession = vi.fn();
@@ -56,7 +56,7 @@ import {
 import { POST as markAllNotificationsReadPost } from '@/app/api/notifications/read-all/route';
 import { GET as listDepartmentsGet } from '@/app/api/admin/departments/route';
 
-const dialect = new PgDialect();
+const dialect = new SQLiteSyncDialect();
 
 const ADMIN_USER: SessionUser = {
   id: '11111111-1111-4111-8111-111111111111',

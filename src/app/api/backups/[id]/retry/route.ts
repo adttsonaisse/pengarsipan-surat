@@ -7,6 +7,8 @@ import {
 } from '@/lib/backup/engine';
 import { isValidUuid } from '@/lib/upload/file-route-helpers';
 
+export const maxDuration = 300;
+
 export async function POST(
   _request: NextRequest,
   { params }: { params: Promise<{ id: string }> }

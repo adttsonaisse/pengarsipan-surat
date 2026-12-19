@@ -12,6 +12,7 @@ import {
 import {
   StorageDisconnectedError,
   type StorageDownloadResult,
+  type StorageDownloadStreamResult,
   type StorageProvider,
   type StorageQuota,
   type StorageUploadInput,
@@ -311,6 +312,47 @@ export class GDriveStorageProvider implements StorageProvider {
       const buffer = await streamToBuffer(mediaRes.data);
       const mimeType = metaRes.data.mimeType ?? undefined;
       return mimeType ? { buffer, mimeType } : { buffer };
+    } catch (error) {
+      if (error instanceof StorageDisconnectedError) {
+        throw error;
+      }
+      if (isDisconnectedOAuthError(error)) {
+        throw new StorageDisconnectedError('Koneksi Google Drive terputus');
+      }
+      throw error;
+    } finally {
+      await flushTokenSaves();
+    }
+  }
+
+  async downloadStream(
+    storageKey: string
+  ): Promise<StorageDownloadStreamResult> {
+    const fileId = storageKey.trim();
+    if (!fileId) {
+      throw new Error('Kunci file Google Drive tidak valid');
+    }
+
+    const { drive, flushTokenSaves } = await this.getAuthorizedDrive();
+    try {
+      const metaRes = await drive.files.get({
+        fileId,
+        fields: 'id, mimeType, size',
+      });
+      const mediaRes = await drive.files.get(
+        { fileId, alt: 'media' },
+        { responseType: 'stream' }
+      );
+      const stream = Readable.toWeb(
+        mediaRes.data as unknown as Readable
+      ) as unknown as ReadableStream<Uint8Array>;
+      const mimeType = metaRes.data.mimeType ?? undefined;
+      const size = parseNonNegativeNumber(metaRes.data.size);
+      return {
+        stream,
+        ...(size > 0 ? { size } : {}),
+        ...(mimeType ? { mimeType } : {}),
+      };
     } catch (error) {
       if (error instanceof StorageDisconnectedError) {
         throw error;

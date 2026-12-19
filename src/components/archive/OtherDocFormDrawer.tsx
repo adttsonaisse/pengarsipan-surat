@@ -1,5 +1,10 @@
 'use client';
 
+import { useUploadModal } from '@/components/upload/UploadModalContext';
+import {
+  pdfCompressionNote,
+  uploadFile,
+} from '@/components/upload/upload-file';
 import {
   useEffect,
   useMemo,
@@ -60,7 +65,8 @@ type FieldErrors = {
 };
 
 function preValidateFile(
-  file: File
+  file: File,
+  maxUploadSizeMb: number
 ): { ok: true; isPdf: boolean } | { ok: false; message: string } {
   const name = file.name.trim();
   const dotIdx = name.lastIndexOf('.');
@@ -76,6 +82,13 @@ function preValidateFile(
     return {
       ok: false,
       message: 'Format file tidak didukung, hanya PDF atau JPG',
+    };
+  }
+
+  if (file.size > maxUploadSizeMb * 1024 * 1024) {
+    return {
+      ok: false,
+      message: `Ukuran terlalu besar, maks. ${maxUploadSizeMb} MB`,
     };
   }
 
@@ -123,6 +136,8 @@ function OtherDocFormDrawerBody({
     });
 
   const [isUploading, setIsUploading] = useState(false);
+  const { uploadTransport, pdfCompressionEnabled, userId, maxUploadSizeMb } =
+    useUploadModal();
   const [uploadProgress, setUploadProgress] = useState(0);
   const [uploadingFilename, setUploadingFilename] = useState<string | null>(
     null
@@ -217,7 +232,7 @@ function OtherDocFormDrawerBody({
       return;
     }
 
-    const validation = preValidateFile(file);
+    const validation = preValidateFile(file, maxUploadSizeMb);
     if (!validation.ok) {
       setUploadError(validation.message);
       return;
@@ -245,13 +260,18 @@ function OtherDocFormDrawerBody({
     }, 220);
 
     try {
-      const formData = new FormData();
-      formData.append('file', file);
-
-      const response = await fetch('/api/uploads', {
-        method: 'POST',
-        body: formData,
+      const response = await uploadFile(file, {
+        transport: uploadTransport,
+        userId,
+        maxUploadSizeMb,
         signal: controller.signal,
+        onTransferProgress: (percentage) => {
+          const mapped = 4 + Math.round(percentage * 0.66);
+          setUploadProgress((prev) => Math.max(prev, mapped));
+        },
+        onServerPhase: () => {
+          setUploadProgress((prev) => Math.max(prev, 72));
+        },
       });
 
       const payload = (await response.json().catch(() => null)) as {
@@ -686,7 +706,7 @@ function OtherDocFormDrawerBody({
                       </span>
                     </p>
                     <p className="mt-1 text-[11px] text-[#64748b]">
-                      PDF atau JPG · PDF dikompres otomatis
+                      PDF atau JPG · {pdfCompressionNote(pdfCompressionEnabled)}
                     </p>
                   </div>
                 )}

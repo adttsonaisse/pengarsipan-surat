@@ -1,28 +1,25 @@
 import { and, eq, lt, type SQL } from 'drizzle-orm';
-import { db } from '@/db';
+import { db as defaultDb, type Database } from '@/db';
 import { fileAssets } from '@/db/schema';
+import { isForeignKeyConstraintError } from '@/lib/db/errors';
+import { withImmediateTx } from '@/lib/db/tx';
 import { getStorageProvider } from '@/lib/storage';
 
 export type StaleAssetRow = { id: string; storageKey: string };
 
-export type RowTx = {
-  /** SELECT ... FOR UPDATE of a row that is still stale PENDING; null if not. */
-  lockStalePending: (id: string, cutoff: Date) => Promise<StaleAssetRow | null>;
-  /** DELETE guarded by status='PENDING'; true only if a row was removed. */
-  deleteGuarded: (id: string) => Promise<boolean>;
-};
-
 export type CleanupDeps = {
+  db?: Database;
   now?: () => Date;
   findStalePending?: (cutoff: Date) => Promise<StaleAssetRow[]>;
-  /** Runs fn inside a DB transaction (rolls back if fn throws). */
-  withRowTx?: <T>(fn: (tx: RowTx) => Promise<T>) => Promise<T>;
+  /**
+   * Short immediate transaction: DELETE the row if it is still stale PENDING and return its
+   * storage key, or null when it was attached / removed / no longer stale. Must not do network I/O.
+   */
+  deleteStalePending?: (id: string, cutoff: Date) => Promise<string | null>;
   /** UPDATE status='ORPHANED' WHERE id AND status='PENDING' (after rollback). */
   markOrphaned?: (id: string) => Promise<void>;
   storage?: { delete: (storageKey: string) => Promise<void> };
 };
-
-const PG_FOREIGN_KEY_VIOLATION = '23503';
 
 /** Only PENDING rows uploaded before `cutoff`; ATTACHED/ORPHANED are never matched. */
 export function buildStalePendingCondition(cutoff: Date): SQL {
@@ -32,22 +29,19 @@ export function buildStalePendingCondition(cutoff: Date): SQL {
   ) as SQL;
 }
 
-function isForeignKeyViolation(error: unknown): boolean {
-  const code = (error as { code?: unknown; cause?: { code?: unknown } } | null);
-  return (
-    code?.code === PG_FOREIGN_KEY_VIOLATION ||
-    code?.cause?.code === PG_FOREIGN_KEY_VIOLATION
-  );
-}
+const isForeignKeyViolation = isForeignKeyConstraintError;
 
 /**
- * Removes PENDING uploads older than `maxAgeHours` (storage object first, then DB row).
- * A storage failure keeps the row so the next run retries it.
+ * Removes PENDING uploads older than `maxAgeHours`. Per orphan: a short DB transaction deletes the
+ * row (guarded by status='PENDING'), and only AFTER it commits is the storage object deleted, so no
+ * network I/O happens while holding the write lock. If the storage delete fails the row is already
+ * gone and the object is leaked (logged with its key) - never a mixed DB/file state.
  */
 export async function cleanupOrphanedUploads(
   maxAgeHours = 24,
   deps: CleanupDeps = {}
 ): Promise<{ deletedCount: number }> {
+  const db = deps.db ?? defaultDb;
   const now = (deps.now ?? (() => new Date()))();
   const cutoff = new Date(now.getTime() - maxAgeHours * 60 * 60 * 1000);
 
@@ -58,32 +52,16 @@ export async function cleanupOrphanedUploads(
         .select({ id: fileAssets.id, storageKey: fileAssets.storageKey })
         .from(fileAssets)
         .where(buildStalePendingCondition(c)));
-  const withRowTx =
-    deps.withRowTx ??
-    (<T>(fn: (tx: RowTx) => Promise<T>) =>
-      db.transaction((tx) =>
-        fn({
-          lockStalePending: async (id, c) => {
-            const [row] = await tx
-              .select({ id: fileAssets.id, storageKey: fileAssets.storageKey })
-              .from(fileAssets)
-              .where(
-                and(eq(fileAssets.id, id), buildStalePendingCondition(c))
-              )
-              .for('update');
-            return row ?? null;
-          },
-          deleteGuarded: async (id) => {
-            const removed = await tx
-              .delete(fileAssets)
-              .where(
-                and(eq(fileAssets.id, id), eq(fileAssets.status, 'PENDING'))
-              )
-              .returning({ id: fileAssets.id });
-            return removed.length > 0;
-          },
-        })
-      ));
+  const deleteStalePending =
+    deps.deleteStalePending ??
+    ((id: string, c: Date) =>
+      withImmediateTx(db, async (tx) => {
+        const removed = await tx
+          .delete(fileAssets)
+          .where(and(eq(fileAssets.id, id), buildStalePendingCondition(c)))
+          .returning({ storageKey: fileAssets.storageKey });
+        return removed[0]?.storageKey ?? null;
+      }));
   const markOrphaned =
     deps.markOrphaned ??
     (async (id: string) => {
@@ -101,18 +79,9 @@ export async function cleanupOrphanedUploads(
 
   let deletedCount = 0;
   for (const candidate of rows) {
+    let storageKey: string | null;
     try {
-      const deleted = await withRowTx(async (tx) => {
-        const locked = await tx.lockStalePending(candidate.id, cutoff);
-        if (!locked) {
-          return false; // attached / removed / no longer stale
-        }
-        await storage.delete(locked.storageKey);
-        return tx.deleteGuarded(locked.id);
-      });
-      if (deleted) {
-        deletedCount += 1;
-      }
+      storageKey = await deleteStalePending(candidate.id, cutoff);
     } catch (error) {
       const message = error instanceof Error ? error.message : error;
       if (isForeignKeyViolation(error)) {
@@ -134,6 +103,18 @@ export async function cleanupOrphanedUploads(
           message
         );
       }
+      continue;
+    }
+    if (storageKey === null) continue; // attached / removed / no longer stale
+
+    deletedCount += 1;
+    try {
+      await storage.delete(storageKey);
+    } catch (error) {
+      console.error(
+        `[cleanup-orphans] row ${candidate.id} deleted but storage object "${storageKey}" could not be removed (leaked, delete manually)`,
+        error instanceof Error ? error.message : error
+      );
     }
   }
   return { deletedCount };

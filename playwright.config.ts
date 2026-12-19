@@ -21,7 +21,7 @@ export default defineConfig({
   projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'], viewport: { width: 1440, height: 900 } } }],
   // The DB must be rebuilt before the server boots (Playwright starts webServer
   // before globalSetup), so the deterministic bootstrap is chained into the
-  // command: fresh earsip_e2e DB + isolated storage -> production build -> start.
+  // command: fresh .e2e-data/e2e.db + isolated storage -> production build -> start.
   webServer: {
     command: `npx tsx tests/e2e/support/prepare.ts && npx next build && npx next start -p ${E2E_PORT}`,
     url: `${baseURL}/login`,

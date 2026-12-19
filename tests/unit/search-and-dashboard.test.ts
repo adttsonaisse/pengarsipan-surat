@@ -1,22 +1,11 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
-import type { SQL } from 'drizzle-orm';
-import { PgDialect } from 'drizzle-orm/pg-core';
 import type { SessionUser } from '@/lib/auth/session';
 
 const mockRequireApiSession = vi.fn();
-const mockDbSelect = vi.fn();
-const mockDbExecute = vi.fn();
 
 vi.mock('@/lib/auth/rbac', () => ({
   requireApiSession: (...args: unknown[]) => mockRequireApiSession(...args),
-}));
-
-vi.mock('@/db', () => ({
-  db: {
-    select: (...args: unknown[]) => mockDbSelect(...args),
-    execute: (...args: unknown[]) => mockDbExecute(...args),
-  },
 }));
 
 import {
@@ -32,8 +21,19 @@ import {
 } from '@/lib/archive/search';
 import { GET as searchRouteGet } from '@/app/api/search/route';
 import { GET as dashboardRouteGet } from '@/app/api/dashboard/route';
-
-const dialect = new PgDialect();
+import {
+  backupJobs,
+  departments,
+  dispositionRecipients,
+  dispositions,
+  documentTypes,
+  fileAssets,
+  letterCategories,
+  letters,
+  otherDocuments,
+  users,
+} from '@/db/schema';
+import { createTestDb } from '../support/test-db';
 
 const STAF_TU_USER: SessionUser = {
   id: '22222222-2222-4222-8222-222222222222',
@@ -43,10 +43,6 @@ const STAF_TU_USER: SessionUser = {
   role: 'STAF_TU',
   departmentId: null,
 };
-
-const VALID_UUID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
-const CATEGORY_UUID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
-const FILE_ASSET_ID = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
 
 function unauthorizedResponse() {
   return new Response(
@@ -132,8 +128,6 @@ describe('normalizeSearchParams', () => {
 describe('searchArchives & GET /api/search', () => {
   beforeEach(() => {
     mockRequireApiSession.mockReset();
-    mockDbSelect.mockReset();
-    mockDbExecute.mockReset();
   });
 
   it('returns 401 when unauthenticated on GET /api/search', async () => {
@@ -171,464 +165,326 @@ describe('searchArchives & GET /api/search', () => {
     );
     expect(invalidSortRes.status).toBe(400);
 
-    expect(mockDbExecute).not.toHaveBeenCalled();
   });
 
-  it('builds parameterized UNION ALL SQL with deleted_at guards, ILIKE escaping, effective_date, and deterministic ordering', async () => {
-    mockRequireApiSession.mockResolvedValueOnce({ user: STAF_TU_USER });
-    mockDbExecute.mockResolvedValueOnce({
-      rows: [
-        {
-          total_count: 2,
-          clamped_page: 2,
-          id: VALID_UUID,
-          kind: 'MASUK',
-          title: 'Undangan Rapat 100%_Valid',
-          letter_number: '112/SM/XII/2026',
-          category_or_type_id: CATEGORY_UUID,
-          category_or_type_name: 'Undangan',
-          badge_color: null,
-          sender_or_recipient: 'Sekretariat Daerah',
-          letter_date: '2026-12-15',
-          effective_date: '2026-12-15',
-          recorded_at: new Date('2026-12-16T02:30:00.000Z'),
-          notes: 'Catatan penting',
-          file_asset_id: FILE_ASSET_ID,
-          original_filename: 'undangan.pdf',
-          mime_type: 'application/pdf',
-          original_size_bytes: 2048,
-          stored_size_bytes: 1024,
-          is_compressed: true,
-        },
-      ],
+  describe('on a real SQLite database', () => {
+    let ctx: Awaited<ReturnType<typeof createTestDb>>;
+    let userId: string;
+    let categoryId: string;
+    let typeId: string;
+    let seq = 0;
+    const g = globalThis as unknown as { __earsipDb?: unknown };
+
+    beforeAll(async () => {
+      ctx = await createTestDb();
+      g.__earsipDb = ctx.db;
+      const [u] = await ctx.db
+        .insert(users)
+        .values({
+          fullName: 'Uji',
+          email: 'uji@example.test',
+          passwordHash: 'x',
+          jobTitle: 'Staf',
+          role: 'STAF_TU',
+        })
+        .returning();
+      userId = u.id;
+      const [c] = await ctx.db
+        .insert(letterCategories)
+        .values({ name: 'Undangan', normalizedName: 'undangan' })
+        .returning();
+      categoryId = c.id;
+      const [t] = await ctx.db
+        .insert(documentTypes)
+        .values({ name: 'Nota', normalizedName: 'nota', badgeColor: '#112233' })
+        .returning();
+      typeId = t.id;
     });
 
-    const url = new URL('http://localhost:3000/api/search');
-    url.searchParams.set('q', '100%_\\test');
-    url.searchParams.set('kind', 'MASUK');
-    url.searchParams.set('categoryOrTypeId', CATEGORY_UUID);
-    url.searchParams.set('dateFrom', '2026-12-01');
-    url.searchParams.set('dateTo', '2026-12-31');
-    url.searchParams.set('sort', 'title_asc');
-    url.searchParams.set('page', '2');
-    url.searchParams.set('pageSize', '25');
-
-    const res = await searchRouteGet(new NextRequest(url));
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as {
-      items: Array<{
-        id: string;
-        kind: string;
-        title: string;
-        letterNumber: string | null;
-        effectiveDate: string;
-      }>;
-      total: number;
-      page: number;
-      pageSize: number;
-    };
-
-    expect(body).toMatchObject({
-      total: 2,
-      page: 2,
-      pageSize: 25,
-    });
-    expect(body.items).toHaveLength(1);
-    expect(body.items[0]).toMatchObject({
-      id: VALID_UUID,
-      kind: 'MASUK',
-      title: 'Undangan Rapat 100%_Valid',
-      letterNumber: '112/SM/XII/2026',
-      effectiveDate: '2026-12-15',
+    afterAll(async () => {
+      g.__earsipDb = undefined;
+      await ctx.cleanup();
     });
 
-    expect(mockDbExecute).toHaveBeenCalledTimes(1);
-    const compiled = dialect.sqlToQuery(mockDbExecute.mock.calls[0]?.[0] as SQL);
-    expect(compiled.sql).toContain('UNION ALL');
-    expect(compiled.sql).toContain('l.deleted_at IS NULL');
-    expect(compiled.sql).toContain('od.deleted_at IS NULL');
-    expect(compiled.sql).toContain("AT TIME ZONE 'Asia/Jakarta'");
-    expect(compiled.sql).toContain('lower(u.title) ASC, u.id ASC');
-    expect(compiled.sql).toContain("ESCAPE '\\'");
-    expect(compiled.params).toContain('%100\\%\\_\\\\test%');
-    expect(compiled.params).toContain('MASUK');
-    expect(compiled.params).toContain(CATEGORY_UUID);
-    expect(compiled.params).toContain('2026-12-01');
-    expect(compiled.params).toContain('2026-12-31');
-    expect(compiled.params).toContain(2);
-    expect(compiled.params).toContain(25);
-  });
+    async function clearAll() {
+      await ctx.db.delete(dispositionRecipients);
+      await ctx.db.delete(dispositions);
+      await ctx.db.delete(letters);
+      await ctx.db.delete(otherDocuments);
+      await ctx.db.delete(fileAssets);
+    }
 
-  it('uses newest and oldest deterministic tie-breaking orderings and returns empty items when total is 0', async () => {
-    mockDbExecute.mockResolvedValue({
-      rows: [
-        {
-          total_count: 0,
-          clamped_page: 1,
-          id: null,
-        },
-      ],
-    });
+    async function mkFile() {
+      seq += 1;
+      const [f] = await ctx.db
+        .insert(fileAssets)
+        .values({
+          originalFilename: `f${seq}.pdf`,
+          mimeType: 'application/pdf',
+          originalSizeBytes: 2000,
+          storedSizeBytes: 1000,
+          isCompressed: true,
+          storageDriver: 'LOCAL',
+          storageKey: `k${seq}`,
+          storagePath: `k${seq}`,
+          status: 'ATTACHED',
+          uploadedBy: userId,
+        })
+        .returning();
+      return f.id;
+    }
 
-    const oldestResult = await searchArchives({
-      q: 'tidak-ada',
-      kind: 'ALL',
-      sort: 'oldest',
-      page: 5,
-      pageSize: 100,
-    });
-    expect(oldestResult).toEqual({
-      items: [],
-      total: 0,
-      page: 1,
-      pageSize: 50,
-    });
-
-    const oldestSql = dialect.sqlToQuery(mockDbExecute.mock.calls[0]?.[0] as SQL);
-    expect(oldestSql.sql).toContain('u.recorded_at ASC, u.id ASC');
-
-    await searchArchives({ kind: 'DOKUMEN', sort: 'newest' });
-    const newestSql = dialect.sqlToQuery(mockDbExecute.mock.calls[1]?.[0] as SQL);
-    expect(newestSql.sql).toContain('u.recorded_at DESC, u.id DESC');
-  });
-});
-
-describe('getDashboardSummary & GET /api/dashboard', () => {
-  beforeEach(() => {
-    mockRequireApiSession.mockReset();
-    mockDbSelect.mockReset();
-    mockDbExecute.mockReset();
-  });
-
-  it('returns 401 when unauthenticated on GET /api/dashboard', async () => {
-    mockRequireApiSession.mockResolvedValueOnce({
-      response: unauthorizedResponse(),
-    });
-
-    const res = await dashboardRouteGet();
-    expect(res.status).toBe(401);
-  });
-
-  it('returns zero KPIs and null latest letters on empty database (AC-001.3)', async () => {
-    mockRequireApiSession.mockResolvedValueOnce({ user: STAF_TU_USER });
-
-    mockDbSelect.mockReturnValueOnce({
-      from: vi.fn().mockReturnValue({
-        where: vi.fn().mockResolvedValue([{ count: 0 }]),
-      }),
-    });
-    mockDbSelect.mockReturnValueOnce({
-      from: vi.fn().mockReturnValue({
-        where: vi.fn().mockResolvedValue([{ count: 0 }]),
-      }),
-    });
-    mockDbSelect.mockReturnValueOnce({
-      from: vi.fn().mockReturnValue({
-        where: vi.fn().mockResolvedValue([{ count: 0 }]),
-      }),
-    });
-    for (let i = 0; i < 3; i += 1) {
-      mockDbSelect.mockReturnValueOnce({
-        from: vi.fn().mockReturnValue({
-          innerJoin: vi.fn().mockReturnValue({
-            innerJoin: vi.fn().mockReturnValue({
-              where: vi.fn().mockReturnValue({
-                orderBy: vi.fn().mockReturnValue({
-                  limit: vi.fn().mockResolvedValue([]),
-                }),
-              }),
-            }),
-          }),
-        }),
+    async function mkDoc(title: string, recordedAt: Date, notes: string | null = null) {
+      await ctx.db.insert(otherDocuments).values({
+        title,
+        documentTypeId: typeId,
+        notes,
+        recordedAt,
+        fileAssetId: await mkFile(),
+        createdBy: userId,
       });
     }
-    mockDbSelect.mockReturnValueOnce({
-      from: vi.fn().mockReturnValue({
-        orderBy: vi.fn().mockReturnValue({
-          limit: vi.fn().mockResolvedValue([]),
-        }),
-      }),
-    });
-    mockDbSelect.mockReturnValueOnce({
-      from: vi.fn().mockReturnValue({
-        innerJoin: vi.fn().mockReturnValue({
-          innerJoin: vi.fn().mockReturnValue({
-            where: vi.fn().mockResolvedValue([{ count: 0 }]),
-          }),
-        }),
-      }),
-    });
-    mockDbSelect.mockReturnValueOnce({
-      from: vi.fn().mockReturnValue({
-        innerJoin: vi.fn().mockReturnValue({
-          innerJoin: vi.fn().mockReturnValue({
-            innerJoin: vi.fn().mockReturnValue({
-              innerJoin: vi.fn().mockReturnValue({
-                where: vi.fn().mockReturnValue({
-                  orderBy: vi.fn().mockReturnValue({
-                    limit: vi.fn().mockResolvedValue([]),
-                  }),
-                }),
-              }),
-            }),
-          }),
-        }),
-      }),
+
+    async function mkLetter(
+      over: Partial<typeof letters.$inferInsert> & { title: string }
+    ) {
+      seq += 1;
+      await ctx.db.insert(letters).values({
+        letterType: 'MASUK',
+        letterNumber: `N-${seq}`,
+        categoryId,
+        senderOrRecipient: 'Sekda',
+        letterDate: '2026-12-15',
+        recordedAt: new Date('2026-12-16T02:30:00.000Z'),
+        fileAssetId: await mkFile(),
+        createdBy: userId,
+        ...over,
+      });
+    }
+
+    beforeEach(async () => {
+      await clearAll();
     });
 
-    const res = await dashboardRouteGet();
-    expect(res.status).toBe(200);
-    const body = await res.json();
-    expect(body).toEqual({
-      kpis: {
-        totalLetters: 0,
-        lettersThisMonth: 0,
-        totalOtherDocuments: 0,
-      },
-      latestMasuk: null,
-      latestKeluar: null,
-      recentLetters: [],
-      actionableDispositions: {
-        totalActionable: 0,
-        items: [],
-      },
-      latestBackup: null,
-    });
-  });
+    it('applies Jakarta-midnight date filters to other documents (00:30 WIB 2026-12-18)', async () => {
+      await mkDoc('Nota Tengah Malam', new Date('2026-12-17T17:30:00.000Z'));
 
-  it('enforces deleted_at IS NULL across all KPI & list queries and maps non-deleted records', async () => {
-    const masukRow = {
-      id: VALID_UUID,
-      letterType: 'MASUK',
-      letterNumber: '112/SM/XII/2026',
-      title: 'Undangan Rapat',
-      categoryId: CATEGORY_UUID,
-      categoryName: 'Undangan',
-      senderOrRecipient: 'Sekretariat Daerah',
-      letterDate: '2026-12-15',
-      recordedAt: new Date('2026-12-18T02:00:00.000Z'),
-      fileAssetId: FILE_ASSET_ID,
-      originalFilename: 'masuk.pdf',
-      mimeType: 'application/pdf',
-      originalSizeBytes: 2000,
-      storedSizeBytes: 1000,
-      isCompressed: true,
-    };
-
-    const keluarRow = {
-      ...masukRow,
-      id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
-      letterType: 'KELUAR',
-      letterNumber: '045/SK/XII/2026',
-      title: 'Surat Tugas',
-      senderOrRecipient: 'Inspektorat',
-      originalFilename: 'keluar.jpg',
-      mimeType: 'image/jpeg',
-      isCompressed: false,
-    };
-
-    const backupRow = {
-      id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
-      triggerType: 'OTOMATIS',
-      status: 'BERHASIL',
-      totalFiles: 12,
-      totalSizeBytes: 5242880,
-      errorMessage: null,
-      startedAt: new Date('2026-12-17T19:00:00.000Z'),
-      finishedAt: new Date('2026-12-17T19:01:30.000Z'),
-    };
-
-    const whereArgs: SQL[] = [];
-    const captureCountSelect = (count: number) => ({
-      from: vi.fn().mockReturnValue({
-        where: vi.fn((arg: SQL) => {
-          whereArgs.push(arg);
-          return Promise.resolve([{ count }]);
-        }),
-      }),
-    });
-    const captureLetterSelect = (rows: unknown[]) => ({
-      from: vi.fn().mockReturnValue({
-        innerJoin: vi.fn().mockReturnValue({
-          innerJoin: vi.fn().mockReturnValue({
-            where: vi.fn((arg: SQL) => {
-              whereArgs.push(arg);
-              return {
-                orderBy: vi.fn().mockReturnValue({
-                  limit: vi.fn().mockResolvedValue(rows),
-                }),
-              };
-            }),
-          }),
-        }),
-      }),
-    });
-
-    mockDbSelect
-      .mockReturnValueOnce(captureCountSelect(14))
-      .mockReturnValueOnce(captureCountSelect(5))
-      .mockReturnValueOnce(captureCountSelect(9))
-      .mockReturnValueOnce(captureLetterSelect([masukRow]))
-      .mockReturnValueOnce(captureLetterSelect([keluarRow]))
-      .mockReturnValueOnce(captureLetterSelect([keluarRow, masukRow]))
-      .mockReturnValueOnce({
-        from: vi.fn().mockReturnValue({
-          orderBy: vi.fn().mockReturnValue({
-            limit: vi.fn().mockResolvedValue([backupRow]),
-          }),
-        }),
+      const from = await searchArchives({ dateFrom: '2026-12-18' });
+      expect(from.items.map((i) => i.title)).toEqual(['Nota Tengah Malam']);
+      expect(from.items[0]).toMatchObject({
+        kind: 'DOKUMEN',
+        effectiveDate: '2026-12-18',
+        recordedAt: '2026-12-17T17:30:00.000Z',
+        badgeColor: '#112233',
+        letterDate: null,
+        letterNumber: null,
+        senderOrRecipient: null,
       });
 
-    const summary = await getDashboardSummary(
-      new Date('2026-12-18T10:00:00.000Z')
-    );
+      const to = await searchArchives({ dateTo: '2026-12-17' });
+      expect(to.items).toEqual([]);
+      expect(to.total).toBe(0);
 
-    expect(summary.kpis).toEqual({
-      totalLetters: 14,
-      lettersThisMonth: 5,
-      totalOtherDocuments: 9,
-    });
-    expect(summary.latestMasuk?.letterNumber).toBe('112/SM/XII/2026');
-    expect(summary.latestKeluar?.letterNumber).toBe('045/SK/XII/2026');
-    expect(summary.recentLetters).toHaveLength(2);
-    expect(summary.recentLetters[0]?.recordedAt).toBe(
-      '2026-12-18T02:00:00.000Z'
-    );
-    expect(summary.latestBackup).toEqual({
-      id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
-      triggerType: 'OTOMATIS',
-      status: 'BERHASIL',
-      totalFiles: 12,
-      totalSizeBytes: 5242880,
-      errorMessage: null,
-      startedAt: '2026-12-17T19:00:00.000Z',
-      finishedAt: '2026-12-17T19:01:30.000Z',
+      const exact = await searchArchives({
+        dateFrom: '2026-12-18',
+        dateTo: '2026-12-18',
+      });
+      expect(exact.total).toBe(1);
     });
 
-    expect(whereArgs).toHaveLength(6);
-    const compiledWheres = whereArgs.map((arg) => dialect.sqlToQuery(arg));
-    expect(compiledWheres[0]?.sql).toContain('"letters"."deleted_at" is null');
-    expect(compiledWheres[1]?.sql).toContain('"letters"."deleted_at" is null');
-    expect(compiledWheres[2]?.sql).toContain(
-      '"other_documents"."deleted_at" is null'
-    );
-    expect(compiledWheres[3]?.sql).toContain('"letters"."deleted_at" is null');
-    expect(compiledWheres[4]?.sql).toContain('"letters"."deleted_at" is null');
-    expect(compiledWheres[5]?.sql).toContain('"letters"."deleted_at" is null');
-  });
-
-  it('scopes actionableDispositions by departmentId for BAGIAN users in getDashboardSummary', async () => {
-    const deptId = '55555555-5555-4555-8555-555555555555';
-    const bagianUser: SessionUser = {
-      id: '44444444-4444-4444-8444-444444444444',
-      fullName: 'Siti Rahma',
-      email: 'kepegawaian@instansi.go.id',
-      jobTitle: 'Kepala Bagian Kepegawaian',
-      role: 'BAGIAN',
-      departmentId: deptId,
-    };
-
-    const capturedDispWheres: SQL[] = [];
-
-    const emptyCountSelect = () => ({
-      from: vi.fn().mockReturnValue({
-        where: vi.fn().mockResolvedValue([{ count: 0 }]),
-      }),
-    });
-    const emptyLetterSelect = () => ({
-      from: vi.fn().mockReturnValue({
-        innerJoin: vi.fn().mockReturnValue({
-          innerJoin: vi.fn().mockReturnValue({
-            where: vi.fn().mockReturnValue({
-              orderBy: vi.fn().mockReturnValue({
-                limit: vi.fn().mockResolvedValue([]),
-              }),
-            }),
-          }),
-        }),
-      }),
+    it('filters letters by letter_date string and maps the letter row', async () => {
+      await mkLetter({ title: 'Undangan Rapat', letterDate: '2026-12-15' });
+      const hit = await searchArchives({ dateFrom: '2026-12-15', dateTo: '2026-12-15' });
+      expect(hit.items).toHaveLength(1);
+      expect(hit.items[0]).toMatchObject({
+        kind: 'MASUK',
+        title: 'Undangan Rapat',
+        categoryOrTypeId: categoryId,
+        categoryOrTypeName: 'Undangan',
+        badgeColor: null,
+        senderOrRecipient: 'Sekda',
+        letterDate: '2026-12-15',
+        effectiveDate: '2026-12-15',
+        recordedAt: '2026-12-16T02:30:00.000Z',
+        fileAsset: {
+          originalFilename: expect.stringMatching(/\.pdf$/),
+          mimeType: 'application/pdf',
+          originalSizeBytes: 2000,
+          storedSizeBytes: 1000,
+          isCompressed: true,
+        },
+      });
+      expect((await searchArchives({ dateTo: '2026-12-14' })).total).toBe(0);
     });
 
-    mockDbSelect
-      .mockReturnValueOnce(emptyCountSelect())
-      .mockReturnValueOnce(emptyCountSelect())
-      .mockReturnValueOnce(emptyCountSelect())
-      .mockReturnValueOnce(emptyLetterSelect())
-      .mockReturnValueOnce(emptyLetterSelect())
-      .mockReturnValueOnce(emptyLetterSelect())
-      .mockReturnValueOnce({
-        from: vi.fn().mockReturnValue({
-          orderBy: vi.fn().mockReturnValue({
-            limit: vi.fn().mockResolvedValue([]),
-          }),
-        }),
-      })
-      .mockReturnValueOnce({
-        from: vi.fn().mockReturnValue({
-          innerJoin: vi.fn().mockReturnValue({
-            innerJoin: vi.fn().mockReturnValue({
-              where: vi.fn((arg: SQL) => {
-                capturedDispWheres.push(arg);
-                return Promise.resolve([{ count: 3 }]);
-              }),
-            }),
-          }),
-        }),
-      })
-      .mockReturnValueOnce({
-        from: vi.fn().mockReturnValue({
-          innerJoin: vi.fn().mockReturnValue({
-            innerJoin: vi.fn().mockReturnValue({
-              innerJoin: vi.fn().mockReturnValue({
-                innerJoin: vi.fn().mockReturnValue({
-                  where: vi.fn((arg: SQL) => {
-                    capturedDispWheres.push(arg);
-                    return {
-                      orderBy: vi.fn().mockReturnValue({
-                        limit: vi.fn().mockResolvedValue([
-                          {
-                            recipientId: '11111111-1111-4111-8111-111111111119',
-                            dispositionId: '22222222-2222-4222-8222-222222222229',
-                            letterId: VALID_UUID,
-                            letterNumber: '115/SM/XII/2026',
-                            letterTitle: 'Edaran Cuti Bersama',
-                            senderUserId: STAF_TU_USER.id,
-                            senderName: STAF_TU_USER.fullName,
-                            departmentId: deptId,
-                            departmentName: 'Bagian Kepegawaian',
-                            instruction: 'Tindak lanjuti segera',
-                            dueDate: '2026-12-20',
-                            status: 'BELUM_DIBACA',
-                            version: 1,
-                            createdAt: new Date('2026-12-18T05:00:00.000Z'),
-                          },
-                        ]),
-                      }),
-                    };
-                  }),
-                }),
-              }),
-            }),
-          }),
-        }),
+    it('matches keywords case-insensitively across the same fields as before', async () => {
+      await mkDoc('MEMO Pimpinan', new Date('2026-12-16T02:00:00.000Z'));
+      await mkDoc('Lain', new Date('2026-12-16T03:00:00.000Z'), 'ada catatan Rahasia');
+      await mkLetter({ title: 'A', letterNumber: 'ZZ-77/ABC' });
+      await mkLetter({ title: 'B', senderOrRecipient: 'Dinas Kesehatan' });
+      await mkLetter({ title: 'C', notes: 'lampiran Penting' });
+      await mkLetter({ title: 'Diskon 100%' });
+
+      const titles = async (q: string) =>
+        (await searchArchives({ q })).items.map((i) => i.title).sort();
+      expect(await titles('memo')).toEqual(['MEMO Pimpinan']);
+      expect(await titles('rahasia')).toEqual(['Lain']);
+      expect(await titles('zz-77')).toEqual(['A']);
+      expect(await titles('kesehatan')).toEqual(['B']);
+      expect(await titles('penting')).toEqual(['C']);
+      expect(await titles('100%')).toEqual(['Diskon 100%']);
+      expect(await titles('%')).toEqual(['Diskon 100%']);
+    });
+
+    it('filters by kind and category/type and excludes soft-deleted rows', async () => {
+      await mkDoc('Dok', new Date('2026-12-16T02:00:00.000Z'));
+      await mkLetter({ title: 'Masuk', letterType: 'MASUK' });
+      await mkLetter({ title: 'Keluar', letterType: 'KELUAR' });
+      await mkLetter({ title: 'Terhapus', deletedAt: new Date() });
+
+      const kinds = async (kind: 'ALL' | 'MASUK' | 'KELUAR' | 'DOKUMEN') =>
+        (await searchArchives({ kind })).items.map((i) => i.title).sort();
+      expect(await kinds('ALL')).toEqual(['Dok', 'Keluar', 'Masuk']);
+      expect(await kinds('MASUK')).toEqual(['Masuk']);
+      expect(await kinds('KELUAR')).toEqual(['Keluar']);
+      expect(await kinds('DOKUMEN')).toEqual(['Dok']);
+
+      const byCat = await searchArchives({ categoryOrTypeId: categoryId });
+      expect(byCat.items.map((i) => i.title).sort()).toEqual(['Keluar', 'Masuk']);
+      const byType = await searchArchives({ categoryOrTypeId: typeId });
+      expect(byType.items.map((i) => i.title)).toEqual(['Dok']);
+    });
+
+    it('sorts newest, oldest and title_asc deterministically', async () => {
+      await mkDoc('b-tengah', new Date('2026-12-16T02:00:00.000Z'));
+      await mkDoc('C-baru', new Date('2026-12-17T02:00:00.000Z'));
+      await mkDoc('a-lama', new Date('2026-12-15T02:00:00.000Z'));
+      const order = async (sort: 'newest' | 'oldest' | 'title_asc') =>
+        (await searchArchives({ sort })).items.map((i) => i.title);
+      expect(await order('newest')).toEqual(['C-baru', 'b-tengah', 'a-lama']);
+      expect(await order('oldest')).toEqual(['a-lama', 'b-tengah', 'C-baru']);
+      expect(await order('title_asc')).toEqual(['a-lama', 'b-tengah', 'C-baru']);
+    });
+
+    it('clamps out-of-range pages to the last page and returns page 1 when empty', async () => {
+      for (let i = 0; i < 25; i += 1) {
+        await mkDoc(`Dok ${i}`, new Date(Date.UTC(2026, 11, 1, 0, i)));
+      }
+      const last = await searchArchives({ page: 99, pageSize: 10 });
+      expect(last.page).toBe(3);
+      expect(last.total).toBe(25);
+      expect(last.items).toHaveLength(5);
+
+      const mid = await searchArchives({ page: 2, pageSize: 10 });
+      expect(mid.page).toBe(2);
+      expect(mid.items).toHaveLength(10);
+
+      const empty = await searchArchives({ q: 'tidak-ada', page: 5, pageSize: 100 });
+      expect(empty).toEqual({ items: [], total: 0, page: 1, pageSize: 50 });
+    });
+
+    it('returns 401 when unauthenticated on GET /api/dashboard', async () => {
+      mockRequireApiSession.mockResolvedValueOnce({
+        response: unauthorizedResponse(),
+      });
+      const res = await dashboardRouteGet();
+      expect(res.status).toBe(401);
+    });
+
+    it('returns zero counters and nulls on an empty database (AC-001.3)', async () => {
+      const summary = await getDashboardSummary(new Date('2026-12-18T10:00:00.000Z'));
+      expect(summary).toEqual({
+        kpis: { totalLetters: 0, lettersThisMonth: 0, totalOtherDocuments: 0 },
+        latestMasuk: null,
+        latestKeluar: null,
+        recentLetters: [],
+        actionableDispositions: { totalActionable: 0, items: [] },
+        latestBackup: null,
+      });
+    });
+
+    it('scopes actionable dispositions by department for BAGIAN and shows all to staff', async () => {
+      const [deptA] = await ctx.db
+        .insert(departments)
+        .values({ name: 'Bagian A', picName: 'PIC A' })
+        .returning();
+      const [deptB] = await ctx.db
+        .insert(departments)
+        .values({ name: 'Bagian B', picName: 'PIC B' })
+        .returning();
+      await mkLetter({ title: 'Surat Disposisi', letterNumber: 'D-1' });
+      const [letter] = await ctx.db.select().from(letters);
+      const [disp] = await ctx.db
+        .insert(dispositions)
+        .values({ letterId: letter.id, senderUserId: userId, instruction: 'Tindak lanjuti' })
+        .returning();
+      await ctx.db.insert(dispositionRecipients).values([
+        { dispositionId: disp.id, departmentId: deptA.id, status: 'BELUM_DIBACA' },
+        { dispositionId: disp.id, departmentId: deptB.id, status: 'DIPROSES' },
+      ]);
+      const now = new Date('2026-12-18T10:00:00.000Z');
+      const mkUser = (role: SessionUser['role'], departmentId: string | null): SessionUser => ({
+        ...STAF_TU_USER,
+        role,
+        departmentId,
       });
 
-    const summary = await getDashboardSummary(
-      bagianUser,
-      new Date('2026-12-18T10:00:00.000Z')
-    );
+      const a = await getDashboardSummary(mkUser('BAGIAN', deptA.id), now);
+      expect(a.actionableDispositions.totalActionable).toBe(1);
+      expect(a.actionableDispositions.items.map((i) => i.departmentId)).toEqual([deptA.id]);
 
-    expect(summary.actionableDispositions.totalActionable).toBe(3);
-    expect(summary.actionableDispositions.items).toHaveLength(1);
-    expect(summary.actionableDispositions.items[0]).toMatchObject({
-      letterNumber: '115/SM/XII/2026',
-      departmentId: deptId,
-      status: 'BELUM_DIBACA',
+      const none = await getDashboardSummary(mkUser('BAGIAN', null), now);
+      expect(none.actionableDispositions).toEqual({ totalActionable: 0, items: [] });
+
+      for (const role of ['STAF_TU', 'PIMPINAN'] as const) {
+        const all = await getDashboardSummary(mkUser(role, null), now);
+        expect(all.actionableDispositions.totalActionable).toBe(2);
+        expect(all.actionableDispositions.items.map((i) => i.departmentId).sort()).toEqual(
+          [deptA.id, deptB.id].sort()
+        );
+      }
     });
 
-    expect(capturedDispWheres).toHaveLength(2);
-    const compiledDisp = dialect.sqlToQuery(capturedDispWheres[0]!);
-    expect(compiledDisp.params).toContain(deptId);
+    it('counts KPIs against Jakarta month bounds and ignores soft-deleted rows', async () => {
+      // 2026-11-30T17:00Z is the first instant of December in Jakarta.
+      await mkLetter({ title: 'Des awal', recordedAt: new Date('2026-11-30T17:00:00.000Z') });
+      await mkLetter({ title: 'Nov akhir', recordedAt: new Date('2026-11-30T16:59:59.999Z') });
+      await mkLetter({
+        title: 'Jan awal',
+        letterType: 'KELUAR',
+        recordedAt: new Date('2026-12-31T17:00:00.000Z'),
+      });
+      await mkLetter({ title: 'Hapus', deletedAt: new Date(), recordedAt: new Date('2026-12-10T00:00:00.000Z') });
+      await mkDoc('Dok', new Date('2026-12-10T00:00:00.000Z'));
+      await ctx.db.insert(backupJobs).values({
+        triggerType: 'MANUAL',
+        status: 'BERHASIL',
+        totalFiles: 12,
+        totalSizeBytes: 5242880,
+        startedAt: new Date('2026-12-17T19:00:00.000Z'),
+        finishedAt: new Date('2026-12-17T19:01:30.000Z'),
+      });
+
+      const s = await getDashboardSummary(new Date('2026-12-18T10:00:00.000Z'));
+      expect(s.kpis).toEqual({
+        totalLetters: 3,
+        lettersThisMonth: 1,
+        totalOtherDocuments: 1,
+      });
+      expect(s.latestMasuk?.title).toBe('Des awal');
+      expect(s.latestKeluar?.title).toBe('Jan awal');
+      expect(s.recentLetters.map((l) => l.title)).toEqual(['Jan awal', 'Des awal', 'Nov akhir']);
+      expect(s.recentLetters[0]?.recordedAt).toBe('2026-12-31T17:00:00.000Z');
+      expect(s.latestBackup).toMatchObject({
+        status: 'BERHASIL',
+        totalFiles: 12,
+        totalSizeBytes: 5242880,
+        errorMessage: null,
+        startedAt: '2026-12-17T19:00:00.000Z',
+        finishedAt: '2026-12-17T19:01:30.000Z',
+      });
+      await ctx.db.delete(backupJobs);
+    });
   });
 });
 

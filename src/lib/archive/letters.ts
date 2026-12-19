@@ -3,7 +3,6 @@ import {
   desc,
   eq,
   gte,
-  ilike,
   inArray,
   isNull,
   lte,
@@ -12,6 +11,8 @@ import {
 } from 'drizzle-orm';
 import { z } from 'zod';
 import { db, type Database } from '@/db';
+import { likeInsensitive } from '@/lib/db/like';
+import { withImmediateTx } from '@/lib/db/tx';
 import {
   dispositionRecipients,
   dispositions,
@@ -453,8 +454,8 @@ function buildLetterWhereClause(filter: {
   if (filter.q) {
     const pattern = `%${escapeLikePattern(filter.q)}%`;
     const searchPredicate = or(
-      ilike(letters.letterNumber, pattern),
-      ilike(letters.title, pattern)
+      likeInsensitive(letters.letterNumber, pattern),
+      likeInsensitive(letters.title, pattern)
     );
     if (searchPredicate) {
       conditions.push(searchPredicate);
@@ -580,7 +581,7 @@ export async function listLetters(filter: LetterFilterInput): Promise<{
   const tabCountRows = await db
     .select({
       letterType: letters.letterType,
-      count: sql<number>`count(*)::int`,
+      count: sql<number>`CAST(count(*) AS INTEGER)`,
     })
     .from(letters)
     .where(isNull(letters.deletedAt))
@@ -597,7 +598,7 @@ export async function listLetters(filter: LetterFilterInput): Promise<{
   }
 
   const [totalRow] = await db
-    .select({ count: sql<number>`count(*)::int` })
+    .select({ count: sql<number>`CAST(count(*) AS INTEGER)` })
     .from(letters)
     .where(whereClause);
 
@@ -782,7 +783,7 @@ export async function createLetter(
   }
   const data = parsed.data;
 
-  return db.transaction(async (tx) => {
+  return withImmediateTx(db, async (tx) => {
     const attachedAsset = await attachPendingFileAsset(tx, data.fileAssetId);
 
     const [category] = await tx
@@ -806,7 +807,7 @@ export async function createLetter(
           isNull(letters.deletedAt),
           gte(letters.letterDate, `${yearStr}-01-01`),
           lte(letters.letterDate, `${yearStr}-12-31`),
-          sql`lower(btrim(${letters.letterNumber})) = ${normalizedNumber}`
+          sql`lower(trim(${letters.letterNumber})) = ${normalizedNumber}`
         )
       )
       .limit(1);
@@ -906,13 +907,12 @@ export async function updateLetter(
   }
   const data = parsed.data;
 
-  return db.transaction(async (tx) => {
+  return withImmediateTx(db, async (tx) => {
     const [existing] = await tx
       .select()
       .from(letters)
       .where(and(eq(letters.id, id), isNull(letters.deletedAt)))
-      .limit(1)
-      .for('update');
+      .limit(1);
 
     if (!existing) {
       throw new LetterNotFoundError();
@@ -1020,7 +1020,7 @@ export async function softDeleteLetter(
     throw new LetterValidationError('ID surat tidak valid');
   }
 
-  await db.transaction(async (tx) => {
+  await withImmediateTx(db, async (tx) => {
     const now = new Date();
     const [deleted] = await tx
       .update(letters)

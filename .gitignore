@@ -33,11 +33,11 @@ yarn-error.log*
 # env files (can opt-in for committing if needed)
 .env*
 !.env.example
-!.env.production.example
 
 # local scratch, storage & superpowers SDD workspace
 /.superpowers/
 /.local-storage/
+/.data/
 /.worktrees/
 
 # vercel
@@ -49,8 +49,7 @@ next-env.d.ts
 
 # playwright e2e
 /.e2e-storage/
+/.e2e-data/
 /playwright-report/
 /test-results/
 
-# worker/migrator bundles
-/dist/

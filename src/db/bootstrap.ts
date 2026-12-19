@@ -95,7 +95,7 @@ export async function bootstrapDatabase(
 
 async function main(): Promise<void> {
   const admin = parseBootstrapEnv(process.env);
-  const database = createDb(process.env.DATABASE_URL ?? '');
+  const database = createDb(process.env.DATABASE_URL ?? '', process.env.DATABASE_AUTH_TOKEN);
   try {
     const { adminCreated } = await bootstrapDatabase(database, admin);
     console.log(
@@ -104,7 +104,7 @@ async function main(): Promise<void> {
         : `[bootstrap] master data ensured; admin ${admin.email} already exists (unchanged)`
     );
   } finally {
-    await database.$client.end();
+    database.$client.close();
   }
 }
 

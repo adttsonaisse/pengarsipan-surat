@@ -289,7 +289,7 @@ export async function listUserNotifications(
       .orderBy(desc(notifications.createdAt), desc(notifications.id))
       .limit(limit),
     db
-      .select({ count: sql<number>`count(*)::int` })
+      .select({ count: sql<number>`CAST(count(*) AS INTEGER)` })
       .from(notifications)
       .where(unreadFilter),
   ]);

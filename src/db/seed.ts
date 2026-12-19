@@ -172,12 +172,12 @@ if (isCliEntrypoint) {
 
   (async () => {
     try {
-      database = createDb(process.env.DATABASE_URL ?? '');
+      database = createDb(process.env.DATABASE_URL ?? '', process.env.DATABASE_AUTH_TOKEN);
       await seedDatabase(database);
       console.log('Database seeded successfully.');
     } finally {
       if (database) {
-        await database.$client.end();
+        database.$client.close();
       }
     }
   })().catch((error: unknown) => {

@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import { Readable } from 'node:stream';
 import {
   lstat,
   mkdir,
@@ -16,6 +18,7 @@ import {
 } from './path-utils';
 import type {
   StorageDownloadResult,
+  StorageDownloadStreamResult,
   StorageProvider,
   StorageQuota,
   StorageUploadInput,
@@ -192,6 +195,27 @@ export class LocalStorageProvider implements StorageProvider {
     const buffer = await readFile(targetFile);
     const mimeType = inferMimeType(segments[segments.length - 1]);
     return mimeType ? { buffer, mimeType } : { buffer };
+  }
+
+  async downloadStream(
+    storageKey: string
+  ): Promise<StorageDownloadStreamResult> {
+    const segments = parseSafeStorageKey(storageKey);
+    const targetFile = this.resolveTarget(segments, true);
+
+    await this.assertNoSymlinkEscape(segments);
+    const stats = await lstat(targetFile);
+    if (!stats.isFile()) {
+      throw new Error('Objek penyimpanan bukan file reguler');
+    }
+
+    const stream = Readable.toWeb(
+      createReadStream(targetFile)
+    ) as unknown as ReadableStream<Uint8Array>;
+    const mimeType = inferMimeType(segments[segments.length - 1]);
+    return mimeType
+      ? { stream, size: stats.size, mimeType }
+      : { stream, size: stats.size };
   }
 
   async delete(storageKey: string): Promise<void> {

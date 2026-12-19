@@ -1,27 +1,19 @@
-import { access, writeFile } from 'node:fs/promises';
-import path from 'node:path';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import { NextRequest } from 'next/server';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
+import { eq } from 'drizzle-orm';
 import type { SessionUser } from '@/lib/auth/session';
-import { StorageDisconnectedError, type StorageProvider } from '@/lib/storage/types';
+import {
+  StorageDisconnectedError,
+  type StorageProvider,
+} from '@/lib/storage/types';
+import { backupJobs, departments, jobLocks, users } from '@/db/schema';
 
 const mockRequireApiSession = vi.fn();
 const mockRecordAuditLog = vi.fn();
 const mockNotifyAdminsBackupFailed = vi.fn();
 const mockGetStorageProvider = vi.fn();
-const mockExecFile = vi.fn();
-const mockDbSelect = vi.fn();
-const mockDbInsert = vi.fn();
-const mockDbUpdate = vi.fn();
-
-vi.mock('node:child_process', () => ({
-  execFile: (
-    file: string,
-    args: string[],
-    options: Record<string, unknown>,
-    callback: (error: Error | null, result?: { stdout: string; stderr: string }) => void
-  ) => mockExecFile(file, args, options, callback),
-}));
+const dbHolder = vi.hoisted(() => ({ current: null as unknown }));
 
 vi.mock('@/lib/auth/rbac', () => ({
   requireApiSession: (...args: unknown[]) => mockRequireApiSession(...args),
@@ -46,34 +38,40 @@ vi.mock('@/lib/storage', async () => {
   };
 });
 
-vi.mock('@/db', () => ({
-  db: {
-    select: (...args: unknown[]) => mockDbSelect(...args),
-    insert: (...args: unknown[]) => mockDbInsert(...args),
-    update: (...args: unknown[]) => mockDbUpdate(...args),
-  },
+// Routes and engine default to the app `db`; point it at the per-test temp database.
+vi.mock('@/db', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/db')>()),
+  db: new Proxy(
+    {},
+    {
+      get: (_t, prop) => {
+        const current = dbHolder.current as Record<string | symbol, unknown>;
+        const value = current[prop];
+        return typeof value === 'function' ? value.bind(current) : value;
+      },
+    }
+  ),
 }));
 
 import {
   executeRestoreSequence,
-  RestoreRollbackFailedError,
   RestoreRolledBackError,
 } from '@/lib/backup/restore-flow';
 import {
   BackupInProgressError,
   BackupNotFoundError,
   BackupValidationError,
-  dumpDb,
   listBackupJobs,
-  restoreDb,
   restoreFromBackup,
   retryBackupJob,
   runBackupJob,
 } from '@/lib/backup/engine';
+import { acquireJobLock } from '@/lib/db/locks';
 import { GET as getBackupsRoute } from '@/app/api/backups/route';
 import { POST as runBackupRoute } from '@/app/api/backups/run/route';
 import { POST as retryBackupRoute } from '@/app/api/backups/[id]/retry/route';
 import { POST as restoreBackupRoute } from '@/app/api/backups/[id]/restore/route';
+import { createTestDb } from '../support/test-db';
 
 const ADMIN_USER: SessionUser = {
   id: '11111111-1111-4111-8111-111111111111',
@@ -83,37 +81,26 @@ const ADMIN_USER: SessionUser = {
   role: 'ADMIN',
   departmentId: null,
 };
-
 const STAF_TU_USER: SessionUser = {
+  ...ADMIN_USER,
   id: '22222222-2222-4222-8222-222222222222',
-  fullName: 'Rina',
-  email: 'rina.tu@instansi.go.id',
-  jobTitle: 'Staf TU',
   role: 'STAF_TU',
-  departmentId: null,
 };
-
 const PIMPINAN_USER: SessionUser = {
+  ...ADMIN_USER,
   id: '33333333-3333-4333-8333-333333333333',
-  fullName: 'Pimpinan',
-  email: 'pimpinan@instansi.go.id',
-  jobTitle: 'Pimpinan',
   role: 'PIMPINAN',
-  departmentId: null,
 };
-
 const BAGIAN_USER: SessionUser = {
+  ...ADMIN_USER,
   id: '44444444-4444-4444-8444-444444444444',
-  fullName: 'Siti Rahma',
-  email: 'kepegawaian@instansi.go.id',
-  jobTitle: 'Kepala Bagian Kepegawaian',
   role: 'BAGIAN',
-  departmentId: '55555555-5555-4555-8555-555555555555',
 };
 
-const BACKUP_ID_1 = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
-const BACKUP_ID_2 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
-const PRE_RESTORE_ID = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+const MISSING_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+
+let ctx: Awaited<ReturnType<typeof createTestDb>>;
+let stored: Map<string, Buffer>;
 
 function unauthorizedResponse() {
   return new Response(
@@ -137,157 +124,74 @@ function makeJsonRequest(url: string, body?: unknown): NextRequest {
   });
 }
 
-function createMockStorage(
+/** In-memory storage that really keeps uploaded snapshots so restore can download them. */
+function createMemoryStorage(
   overrides: Partial<StorageProvider> = {}
 ): StorageProvider {
   return {
     driver: 'LOCAL',
-    upload: vi.fn(async ({ filename }) => ({
-      storageKey: `backups/${filename}`,
-      storagePath: `/e-Arsip/backups/${filename}`,
-    })),
-    download: vi.fn(async () => ({
-      buffer: Buffer.from('target-dump-bytes'),
-      mimeType: 'application/octet-stream',
-    })),
+    upload: vi.fn(async ({ buffer, filename }) => {
+      const storageKey = `backups/${stored.size}-${filename}`;
+      stored.set(storageKey, buffer);
+      return { storageKey, storagePath: `/e-Arsip/${storageKey}` };
+    }),
+    download: vi.fn(async (key: string) => {
+      const buffer = stored.get(key);
+      if (!buffer) throw new Error('not found');
+      return { buffer, mimeType: 'application/gzip' };
+    }),
     delete: vi.fn(async () => undefined),
-    getQuota: vi.fn(async () => ({
-      connected: true,
-      accountEmail: null,
-      rootFolder: '/e-Arsip',
-      usedBytes: 100,
-      totalBytes: 1000,
-      percent: 10,
-      lastSyncedAt: new Date().toISOString(),
-    })),
+    getQuota: vi.fn(),
     ...overrides,
-  };
+  } as unknown as StorageProvider;
 }
 
-function makeBackupDbRow(
-  overrides: Partial<{
-    id: string;
-    triggerType: 'OTOMATIS' | 'MANUAL' | 'PRE_RESTORE';
-    status: 'BERJALAN' | 'BERHASIL' | 'GAGAL';
-    totalFiles: number;
-    totalSizeBytes: number;
-    storageKey: string | null;
-    errorMessage: string | null;
-    createdBy: string | null;
-    startedAt: Date;
-    finishedAt: Date | null;
-  }> = {}
-) {
-  return {
-    id: BACKUP_ID_1,
-    triggerType: 'MANUAL' as const,
-    status: 'BERHASIL' as const,
-    totalFiles: 12,
-    totalSizeBytes: 2048,
-    storageKey: 'backups/earsip-backup-20261218-020000.dump',
-    errorMessage: null,
-    createdBy: ADMIN_USER.id,
-    startedAt: new Date('2026-12-18T02:00:00.000Z'),
-    finishedAt: new Date('2026-12-18T02:00:05.000Z'),
-    ...overrides,
-  };
-}
-
-function mockSelectReturning(rows: unknown[]) {
-  mockDbSelect.mockReturnValueOnce({
-    from: vi.fn().mockReturnValue({
-      where: vi.fn().mockResolvedValue(rows),
-    }),
+async function seedAdmin() {
+  await ctx.db.insert(users).values({
+    id: ADMIN_USER.id,
+    fullName: ADMIN_USER.fullName,
+    email: ADMIN_USER.email,
+    passwordHash: 'hash',
+    jobTitle: 'Admin',
+    role: 'ADMIN',
   });
 }
 
-function mockSelectLimitReturning(rows: unknown[]) {
-  mockDbSelect.mockReturnValueOnce({
-    from: vi.fn().mockReturnValue({
-      where: vi.fn().mockReturnValue({
-        limit: vi.fn().mockResolvedValue(rows),
-      }),
-    }),
-  });
+async function seedDepartment(name: string) {
+  await ctx.db.insert(departments).values({ name, picName: 'PIC' });
 }
 
-function mockInsertReturning(row: unknown) {
-  const valuesMock = vi.fn().mockReturnValue({
-    returning: vi.fn().mockResolvedValue([row]),
-  });
-  mockDbInsert.mockReturnValueOnce({
-    values: valuesMock,
-  });
-  return valuesMock;
+async function lockRows() {
+  return ctx.db.select().from(jobLocks);
 }
 
-function mockInsertReconcile() {
-  const onConflictDoUpdateMock = vi.fn().mockResolvedValue(undefined);
-  const valuesMock = vi.fn().mockReturnValue({
-    onConflictDoUpdate: onConflictDoUpdateMock,
-  });
-  mockDbInsert.mockReturnValueOnce({
-    values: valuesMock,
-  });
-  return { valuesMock, onConflictDoUpdateMock };
-}
+beforeEach(async () => {
+  vi.clearAllMocks();
+  stored = new Map();
+  ctx = await createTestDb();
+  dbHolder.current = ctx.db;
+  mockRecordAuditLog.mockResolvedValue(undefined);
+  mockNotifyAdminsBackupFailed.mockResolvedValue(undefined);
+});
 
-function mockUpdateReturning(row: unknown) {
-  const setMock = vi.fn().mockReturnValue({
-    where: vi.fn().mockReturnValue({
-      returning: vi.fn().mockResolvedValue([row]),
-    }),
-  });
-  mockDbUpdate.mockReturnValueOnce({
-    set: setMock,
-  });
-  return setMock;
-}
+afterEach(async () => {
+  await ctx.cleanup();
+});
 
 describe('Backup & Restore Engine', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    process.env.DATABASE_URL =
-      'postgresql://earsip:earsip_dev_password@localhost:5432/earsip';
-    delete process.env.PG_DUMP_BINARY_PATH;
-    delete process.env.PG_RESTORE_BINARY_PATH;
-    mockRecordAuditLog.mockResolvedValue(undefined);
-    mockNotifyAdminsBackupFailed.mockResolvedValue(undefined);
-    mockExecFile.mockImplementation(
-      (
-        _file: string,
-        args: string[],
-        _options: Record<string, unknown>,
-        callback: (
-          error: Error | null,
-          result?: { stdout: string; stderr: string }
-        ) => void
-      ) => {
-        const fIndex = args.indexOf('-f');
-        if (fIndex !== -1 && args[fIndex + 1]) {
-          writeFile(args[fIndex + 1], Buffer.from('pg-dump-content'))
-            .then(() => callback(null, { stdout: '', stderr: '' }))
-            .catch((err) => callback(err as Error));
-          return;
-        }
-        callback(null, { stdout: '', stderr: '' });
-      }
-    );
-  });
-
   describe('executeRestoreSequence', () => {
     it('creates a PRE_RESTORE snapshot before restoring target dump', async () => {
       const order: string[] = [];
       const result = await executeRestoreSequence({
         createPreRestoreSnapshot: async () => {
           order.push('pre-restore');
-          return { id: 'pre-1', buffer: Buffer.from('pre-dump') };
+          return { id: 'pre-1', buffer: Buffer.from('pre-snapshot') };
         },
         downloadTargetBackup: async () => {
           order.push('download-target');
-          return Buffer.from('target-dump');
+          return Buffer.from('target-snapshot');
         },
-        applyDump: async () => {
+        applySnapshot: async () => {
           order.push('apply-target');
         },
       });
@@ -295,11 +199,10 @@ describe('Backup & Restore Engine', () => {
       expect(result.preRestoreBackupId).toBe('pre-1');
     });
 
-    it('automatically rolls back to PRE_RESTORE snapshot when target restore fails (Review Focus #5)', async () => {
-      const applyDump = vi
+    it('throws RestoreRolledBackError on apply failure without re-applying the pre-restore snapshot', async () => {
+      const applySnapshot = vi
         .fn()
-        .mockRejectedValueOnce(new Error('pg_restore exited 1'))
-        .mockResolvedValueOnce(undefined);
+        .mockRejectedValueOnce(new Error('restore exited 1'));
 
       await expect(
         executeRestoreSequence({
@@ -308,20 +211,35 @@ describe('Backup & Restore Engine', () => {
             buffer: Buffer.from('safe-snapshot'),
           }),
           downloadTargetBackup: async () => Buffer.from('corrupt-target'),
-          applyDump,
+          applySnapshot,
         })
-      ).rejects.toThrow(
-        'Restore gagal dan database telah dikembalikan ke snapshot pra-restore'
-      );
+      ).rejects.toMatchObject({
+        name: 'RestoreRolledBackError',
+        preRestoreBackupId: 'pre-1',
+        message:
+          'Restore gagal dan database telah dikembalikan ke snapshot pra-restore',
+      });
 
-      expect(applyDump).toHaveBeenCalledTimes(2);
-      expect(
-        applyDump.mock.calls[1][0].equals(Buffer.from('safe-snapshot'))
-      ).toBe(true);
+      expect(applySnapshot).toHaveBeenCalledTimes(1);
     });
 
-    it('does not call applyDump when pre-restore snapshot or target download fails', async () => {
-      const applyDump = vi.fn();
+    it('rethrows BackupValidationError from the target snapshot as-is', async () => {
+      const applySnapshot = vi
+        .fn()
+        .mockRejectedValueOnce(new BackupValidationError('Format file backup tidak valid'));
+
+      await expect(
+        executeRestoreSequence({
+          createPreRestoreSnapshot: async () => ({ id: 'pre-1', buffer: Buffer.alloc(0) }),
+          downloadTargetBackup: async () => Buffer.from('x'),
+          applySnapshot,
+        })
+      ).rejects.toBeInstanceOf(BackupValidationError);
+      expect(applySnapshot).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not call applySnapshot when pre-restore snapshot or target download fails', async () => {
+      const applySnapshot = vi.fn();
       const downloadTargetBackup = vi.fn();
 
       await expect(
@@ -330,12 +248,12 @@ describe('Backup & Restore Engine', () => {
             throw new Error('snapshot failed');
           },
           downloadTargetBackup,
-          applyDump,
+          applySnapshot,
         })
       ).rejects.toThrow('snapshot failed');
 
       expect(downloadTargetBackup).not.toHaveBeenCalled();
-      expect(applyDump).not.toHaveBeenCalled();
+      expect(applySnapshot).not.toHaveBeenCalled();
 
       await expect(
         executeRestoreSequence({
@@ -346,782 +264,466 @@ describe('Backup & Restore Engine', () => {
           downloadTargetBackup: async () => {
             throw new StorageDisconnectedError();
           },
-          applyDump,
+          applySnapshot,
         })
       ).rejects.toThrow(StorageDisconnectedError);
 
-      expect(applyDump).not.toHaveBeenCalled();
-    });
-
-    it('throws RestoreRollbackFailedError when rollback itself fails', async () => {
-      const applyDump = vi
-        .fn()
-        .mockRejectedValueOnce(new Error('target broken'))
-        .mockRejectedValueOnce(new Error('rollback broken'));
-
-      await expect(
-        executeRestoreSequence({
-          createPreRestoreSnapshot: async () => ({
-            id: 'pre-99',
-            buffer: Buffer.from('safe'),
-          }),
-          downloadTargetBackup: async () => Buffer.from('target'),
-          applyDump,
-        })
-      ).rejects.toBeInstanceOf(RestoreRollbackFailedError);
-    });
-  });
-
-  describe('dumpDb and restoreDb binary invocations', () => {
-    it('invokes pg_dump and pg_restore via execFile without shell interpolation', async () => {
-      process.env.PG_DUMP_BINARY_PATH = '/usr/local/bin/pg_dump';
-      process.env.PG_RESTORE_BINARY_PATH = '/usr/local/bin/pg_restore';
-
-      await dumpDb('/tmp/test-out.dump');
-      expect(mockExecFile).toHaveBeenCalledWith(
-        '/usr/local/bin/pg_dump',
-        [
-          '--format=custom',
-          '--no-owner',
-          '--no-acl',
-          '-f',
-          '/tmp/test-out.dump',
-          'postgresql://earsip:earsip_dev_password@localhost:5432/earsip',
-        ],
-        expect.objectContaining({ timeout: 120_000 }),
-        expect.any(Function)
-      );
-
-      await restoreDb('/tmp/test-in.dump');
-      expect(mockExecFile).toHaveBeenCalledWith(
-        '/usr/local/bin/pg_restore',
-        [
-          '--clean',
-          '--if-exists',
-          '--no-owner',
-          '--no-acl',
-          '--single-transaction',
-          '-d',
-          'postgresql://earsip:earsip_dev_password@localhost:5432/earsip',
-          '/tmp/test-in.dump',
-        ],
-        expect.objectContaining({ timeout: 180_000 }),
-        expect.any(Function)
-      );
-    });
-
-    it('redacts DATABASE_URL credentials from pg_dump / pg_restore errors', async () => {
-      process.env.DATABASE_URL =
-        'postgresql://earsip:super_secret_pw@localhost:5432/earsip';
-      mockExecFile.mockImplementationOnce(
-        (
-          _file: string,
-          _args: string[],
-          _options: Record<string, unknown>,
-          callback: (error: Error | null) => void
-        ) => {
-          const err = new Error(
-            'Command failed: pg_dump --format=custom postgresql://earsip:super_secret_pw@localhost:5432/earsip\npg_dump: error: connection refused'
-          ) as Error & { stderr?: string };
-          err.stderr =
-            'pg_dump: error: connection to postgresql://earsip:super_secret_pw@localhost:5432/earsip failed';
-          callback(err);
-        }
-      );
-
-      let caught: Error | undefined;
-      try {
-        await dumpDb('/tmp/test-fail.dump');
-      } catch (err) {
-        caught = err as Error;
-      }
-      expect(caught).toBeDefined();
-      expect(caught?.message).not.toContain('super_secret_pw');
-      expect(caught?.message).toContain('pg_dump: error:');
-      expect(caught).not.toHaveProperty('cause');
-      expect(JSON.stringify(Object.getOwnPropertyNames(caught!))).not.toContain(
-        'cause'
-      );
-      const serialized = [
-        caught?.message,
-        caught?.stack?.split('\n')[0],
-        ...Object.values(caught as unknown as Record<string, unknown>).map(String),
-      ].join('\n');
-      expect(serialized).not.toContain('super_secret_pw');
-      expect(serialized).not.toContain(
-        'postgresql://earsip:super_secret_pw@localhost:5432/earsip'
-      );
-    });
-
-    it('applies an explicit 10 MiB maxBuffer to pg_dump and pg_restore', async () => {
-      await dumpDb('/tmp/test-out.dump');
-      await restoreDb('/tmp/test-in.dump');
-      const options = mockExecFile.mock.calls.map((call) => call[2]);
-      expect(options).toHaveLength(2);
-      for (const opt of options) {
-        expect(opt).toMatchObject({ maxBuffer: 10 * 1024 * 1024 });
-      }
+      expect(applySnapshot).not.toHaveBeenCalled();
     });
   });
 
   describe('runBackupJob', () => {
-    it('runs backup successfully, uploads dump to backups subfolder, and logs BACKUP_COMPLETED', async () => {
-      const runningRow = makeBackupDbRow({
-        id: BACKUP_ID_1,
-        status: 'BERJALAN',
-        totalFiles: 0,
-        totalSizeBytes: 0,
-        storageKey: null,
-        finishedAt: null,
-      });
-      const completedRow = makeBackupDbRow({
-        id: BACKUP_ID_1,
-        status: 'BERHASIL',
-        totalFiles: 7,
-        totalSizeBytes: 13,
-        storageKey: 'backups/earsip-backup-20261218-020000.dump',
-      });
-
-      mockInsertReturning(runningRow);
-      mockSelectReturning([{ count: 7 }]);
-      const setMock = mockUpdateReturning(completedRow);
-
-      const storage = createMockStorage();
-      const dumpBytes = Buffer.from('custom-dump-1');
+    it('runs a backup, uploads a gzip snapshot to the backups subfolder, and logs BACKUP_COMPLETED', async () => {
+      await seedAdmin();
+      const storage = createMemoryStorage();
 
       const result = await runBackupJob({
         triggerType: 'MANUAL',
         actorUserId: ADMIN_USER.id,
-        deps: {
-          storage,
-          dumpDb: async (outPath) => {
-            await writeFile(outPath, dumpBytes);
-          },
-        },
+        deps: { storage },
       });
 
       expect(result.status).toBe('BERHASIL');
-      expect(result.totalFiles).toBe(7);
-      expect(storage.upload).toHaveBeenCalledWith(
-        expect.objectContaining({
-          buffer: dumpBytes,
-          mimeType: 'application/octet-stream',
-          subfolder: 'backups',
-          filename: expect.stringMatching(/^earsip-backup-\d{8}-\d{6}\.dump$/),
-        })
+      const upload = (storage.upload as ReturnType<typeof vi.fn>).mock.calls[0][0];
+      expect(upload.mimeType).toBe('application/gzip');
+      expect(upload.subfolder).toBe('backups');
+      expect(upload.filename).toMatch(/^earsip-backup-\d{8}-\d{6}\.json\.gz$/);
+      expect(result.storageKey).toBe(`backups/0-${upload.filename}`);
+      expect(result.totalSizeBytes).toBe(upload.buffer.byteLength);
+      expect(JSON.parse(gunzipSync(upload.buffer).toString()).format).toBe(
+        'earsip-snapshot'
       );
-      expect(setMock).toHaveBeenCalledWith(
-        expect.objectContaining({
-          status: 'BERHASIL',
-          totalFiles: 7,
-          totalSizeBytes: dumpBytes.byteLength,
-        })
-      );
+
+      const [row] = await ctx.db.select().from(backupJobs);
+      expect(row.status).toBe('BERHASIL');
+      expect(row.createdBy).toBe(ADMIN_USER.id);
       expect(mockNotifyAdminsBackupFailed).not.toHaveBeenCalled();
       expect(mockRecordAuditLog).toHaveBeenCalledWith(
         expect.objectContaining({
-          actorUserId: ADMIN_USER.id,
           action: 'BACKUP_COMPLETED',
-          entityType: 'backup_job',
-          entityId: BACKUP_ID_1,
+          entityId: result.id,
         })
       );
+      expect(await lockRows()).toEqual([]);
     });
 
-    it('marks job GAGAL with "Gagal, koneksi Drive terputus" and notifies admins on StorageDisconnectedError', async () => {
-      const runningRow = makeBackupDbRow({
-        id: BACKUP_ID_2,
-        status: 'BERJALAN',
-        totalFiles: 0,
-        totalSizeBytes: 0,
-        storageKey: null,
-        finishedAt: null,
-      });
-      const failedRow = makeBackupDbRow({
-        id: BACKUP_ID_2,
-        status: 'GAGAL',
-        totalFiles: 4,
-        totalSizeBytes: 0,
-        storageKey: null,
-        errorMessage: 'Gagal, koneksi Drive terputus',
-      });
+    it('formats the filename in Jakarta time', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-12-17T17:30:05Z'));
+      try {
+        const storage = createMemoryStorage();
+        await runBackupJob({ triggerType: 'MANUAL', deps: { storage } });
+        const upload = (storage.upload as ReturnType<typeof vi.fn>).mock.calls[0][0];
+        expect(upload.filename).toBe('earsip-backup-20261218-003005.json.gz');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
 
-      mockInsertReturning(runningRow);
-      mockSelectReturning([{ count: 4 }]);
-      const setMock = mockUpdateReturning(failedRow);
-
-      const storage = createMockStorage({
-        upload: vi
-          .fn()
-          .mockRejectedValue(
-            new StorageDisconnectedError('Koneksi Google Drive terputus')
-          ),
+    it('marks job GAGAL with the Drive message and notifies admins on StorageDisconnectedError', async () => {
+      const storage = createMemoryStorage({
+        upload: vi.fn().mockRejectedValue(new StorageDisconnectedError()),
       });
 
       const result = await runBackupJob({
         triggerType: 'MANUAL',
-        actorUserId: ADMIN_USER.id,
-        deps: {
-          storage,
-          dumpDb: async (outPath) => {
-            await writeFile(outPath, Buffer.from('dump-ok'));
-          },
-        },
+        actorUserId: null,
+        deps: { storage },
       });
 
       expect(result.status).toBe('GAGAL');
       expect(result.errorMessage).toBe('Gagal, koneksi Drive terputus');
-      expect(setMock).toHaveBeenCalledWith(
-        expect.objectContaining({
-          status: 'GAGAL',
-          errorMessage: 'Gagal, koneksi Drive terputus',
-        })
-      );
       expect(mockNotifyAdminsBackupFailed).toHaveBeenCalledWith({
-        backupJobId: BACKUP_ID_2,
+        backupJobId: result.id,
         errorMessage: 'Gagal, koneksi Drive terputus',
       });
       expect(mockRecordAuditLog).toHaveBeenCalledWith(
-        expect.objectContaining({
-          action: 'BACKUP_FAILED',
-          entityType: 'backup_job',
-          entityId: BACKUP_ID_2,
-        })
+        expect.objectContaining({ action: 'BACKUP_FAILED' })
       );
+      expect(await lockRows()).toEqual([]);
     });
 
-    it('rejects concurrent backup runs with BackupInProgressError', async () => {
-      let releaseDump!: () => void;
-      const dumpGate = new Promise<void>((resolve) => {
-        releaseDump = resolve;
+    it('redacts DATABASE_URL and auth token from persisted error messages', async () => {
+      process.env.DATABASE_URL = 'libsql://secret-db.turso.io';
+      process.env.DATABASE_AUTH_TOKEN = 'tok-123';
+      try {
+        const storage = createMemoryStorage({
+          upload: vi
+            .fn()
+            .mockRejectedValue(
+              new Error('fail libsql://secret-db.turso.io with tok-123')
+            ),
+        });
+        const result = await runBackupJob({
+          triggerType: 'MANUAL',
+          deps: { storage },
+        });
+        expect(result.errorMessage).toBe('fail [REDACTED] with [REDACTED]');
+      } finally {
+        delete process.env.DATABASE_URL;
+        delete process.env.DATABASE_AUTH_TOKEN;
+      }
+    });
+
+    it('persists GAGAL even if the failure notification throws', async () => {
+      mockNotifyAdminsBackupFailed.mockRejectedValue(new Error('notify down'));
+      const storage = createMemoryStorage({
+        upload: vi.fn().mockRejectedValue(new Error('upload failed')),
       });
-
-      mockInsertReturning(
-        makeBackupDbRow({ id: BACKUP_ID_1, status: 'BERJALAN', finishedAt: null })
-      );
-      mockSelectReturning([{ count: 1 }]);
-      mockUpdateReturning(makeBackupDbRow({ id: BACKUP_ID_1, status: 'BERHASIL' }));
-
-      const storage = createMockStorage();
-      const firstRun = runBackupJob({
+      const result = await runBackupJob({
         triggerType: 'MANUAL',
-        actorUserId: ADMIN_USER.id,
-        deps: {
-          storage,
-          dumpDb: async (outPath) => {
-            await dumpGate;
-            await writeFile(outPath, Buffer.from('dump-1'));
-          },
-        },
+        deps: { storage },
       });
+      expect(result.status).toBe('GAGAL');
+      const [row] = await ctx.db.select().from(backupJobs);
+      expect(row.status).toBe('GAGAL');
+      expect(row.errorMessage).toBe('upload failed');
+    });
 
-      await vi.waitFor(() => {
-        expect(mockDbSelect).toHaveBeenCalledTimes(1);
+    it('keeps the backup BERHASIL when the BACKUP_COMPLETED audit log throws', async () => {
+      mockRecordAuditLog.mockRejectedValue(new Error('audit down'));
+      const result = await runBackupJob({
+        triggerType: 'MANUAL',
+        deps: { storage: createMemoryStorage() },
       });
+      expect(result.status).toBe('BERHASIL');
+      expect(mockNotifyAdminsBackupFailed).not.toHaveBeenCalled();
+    });
 
+    it('rejects with BackupInProgressError when another holder owns the lock, and leaves their lock alone', async () => {
+      const foreign = await acquireJobLock(ctx.db, 'backup');
       await expect(
         runBackupJob({
           triggerType: 'MANUAL',
-          actorUserId: ADMIN_USER.id,
-          deps: { storage },
+          deps: { storage: createMemoryStorage() },
         })
       ).rejects.toBeInstanceOf(BackupInProgressError);
-
-      releaseDump();
-      await firstRun;
+      expect((await lockRows())[0].token).toBe(foreign);
+      expect(await ctx.db.select().from(backupJobs)).toEqual([]);
     });
 
-    it('cleans up temp directory on dump failure and persists GAGAL even if notification fails', async () => {
-      let seenTempDir = '';
-      mockInsertReturning(
-        makeBackupDbRow({
-          id: BACKUP_ID_2,
-          status: 'BERJALAN',
-          finishedAt: null,
-        })
-      );
-      mockSelectReturning([{ count: 2 }]);
-      mockUpdateReturning(
-        makeBackupDbRow({
-          id: BACKUP_ID_2,
-          status: 'GAGAL',
-          errorMessage: 'dump failed',
-        })
-      );
-      mockNotifyAdminsBackupFailed.mockRejectedValueOnce(
-        new Error('notif write failed')
-      );
-
+    it('takes over an expired lock left by a crashed holder', async () => {
+      await acquireJobLock(ctx.db, 'backup', -1000);
       const result = await runBackupJob({
         triggerType: 'MANUAL',
-        actorUserId: ADMIN_USER.id,
-        deps: {
-          storage: createMockStorage(),
-          dumpDb: async (outPath) => {
-            seenTempDir = path.dirname(outPath);
-            await expect(access(seenTempDir)).resolves.toBeUndefined();
-            throw new Error('dump failed');
-          },
-        },
+        deps: { storage: createMemoryStorage() },
       });
-
-      expect(result.status).toBe('GAGAL');
-      expect(result.errorMessage).toBe('dump failed');
-      await expect(access(seenTempDir)).rejects.toThrow();
-    });
-
-    it('keeps backup BERHASIL and does not notify failure when BACKUP_COMPLETED audit log throws', async () => {
-      const runningRow = makeBackupDbRow({
-        id: BACKUP_ID_1,
-        status: 'BERJALAN',
-        totalFiles: 0,
-        totalSizeBytes: 0,
-        storageKey: null,
-        finishedAt: null,
-      });
-      const completedRow = makeBackupDbRow({
-        id: BACKUP_ID_1,
-        status: 'BERHASIL',
-        totalFiles: 6,
-        totalSizeBytes: 11,
-        storageKey: 'backups/ok.dump',
-      });
-
-      mockInsertReturning(runningRow);
-      mockSelectReturning([{ count: 6 }]);
-      mockUpdateReturning(completedRow);
-      mockRecordAuditLog.mockRejectedValueOnce(new Error('audit db failure'));
-
-      const result = await runBackupJob({
-        triggerType: 'MANUAL',
-        actorUserId: ADMIN_USER.id,
-        deps: {
-          storage: createMockStorage(),
-          dumpDb: async (outPath) => {
-            await writeFile(outPath, Buffer.from('valid-bytes'));
-          },
-        },
-      });
-
       expect(result.status).toBe('BERHASIL');
-      expect(result.storageKey).toBe('backups/ok.dump');
-      expect(mockDbUpdate).toHaveBeenCalledTimes(1);
-      expect(mockNotifyAdminsBackupFailed).not.toHaveBeenCalled();
     });
   });
 
   describe('restoreFromBackup and retryBackupJob', () => {
-    it('creates PRE_RESTORE snapshot, applies target dump, reconciles both backup_jobs rows, and logs BACKUP_RESTORED', async () => {
-      const targetRow = makeBackupDbRow({
-        id: BACKUP_ID_1,
-        status: 'BERHASIL',
-        totalFiles: 12,
-        totalSizeBytes: 2048,
-        storageKey: 'backups/target.dump',
+    async function backupNow(storage: StorageProvider) {
+      return runBackupJob({
+        triggerType: 'MANUAL',
+        actorUserId: ADMIN_USER.id,
+        deps: { storage },
       });
-      const preRunningRow = makeBackupDbRow({
-        id: PRE_RESTORE_ID,
-        triggerType: 'PRE_RESTORE',
-        status: 'BERJALAN',
-        storageKey: null,
-        finishedAt: null,
-      });
-      const preCompletedRow = makeBackupDbRow({
-        id: PRE_RESTORE_ID,
-        triggerType: 'PRE_RESTORE',
-        status: 'BERHASIL',
-        totalFiles: 3,
-        totalSizeBytes: 19,
-        storageKey: 'backups/pre-restore.dump',
-      });
+    }
 
-      mockSelectLimitReturning([targetRow]);
-      mockInsertReturning(preRunningRow);
-      mockSelectReturning([{ count: 3 }]);
-      mockUpdateReturning(preCompletedRow);
-      const reconcileTarget = mockInsertReconcile();
-      const reconcilePre = mockInsertReconcile();
-
-      const storage = createMockStorage();
-      const restoreDbSpy = vi.fn(async () => undefined);
+    it('creates a PRE_RESTORE snapshot, restores the data, keeps both backup_jobs rows, and logs BACKUP_RESTORED', async () => {
+      await seedAdmin();
+      await seedDepartment('Kepegawaian');
+      const storage = createMemoryStorage();
+      const target = await backupNow(storage);
+      await seedDepartment('Keuangan');
 
       const result = await restoreFromBackup({
-        backupJobId: BACKUP_ID_1,
+        backupJobId: target.id,
         actorUserId: ADMIN_USER.id,
-        deps: {
-          storage,
-          dumpDb: async (outPath) => {
-            await writeFile(outPath, Buffer.from('pre-snapshot-bytes'));
-          },
-          restoreDb: restoreDbSpy,
-        },
+        deps: { storage },
       });
 
-      expect(result).toEqual({
-        restoredFromId: BACKUP_ID_1,
-        preRestoreBackupId: PRE_RESTORE_ID,
-      });
-      expect(storage.download).toHaveBeenCalledWith('backups/target.dump');
-      expect(restoreDbSpy).toHaveBeenCalledTimes(1);
-      expect(reconcileTarget.valuesMock).toHaveBeenCalledWith(
-        expect.objectContaining({
-          id: BACKUP_ID_1,
-          status: 'BERHASIL',
-          storageKey: 'backups/target.dump',
-          totalFiles: 12,
-          totalSizeBytes: 2048,
-        })
-      );
-      expect(reconcileTarget.onConflictDoUpdateMock).toHaveBeenCalledWith(
-        expect.objectContaining({
-          set: expect.objectContaining({
-            status: 'BERHASIL',
-            storageKey: 'backups/target.dump',
-          }),
-        })
-      );
-      expect(reconcilePre.valuesMock).toHaveBeenCalledWith(
-        expect.objectContaining({
-          id: PRE_RESTORE_ID,
-          triggerType: 'PRE_RESTORE',
-          status: 'BERHASIL',
-          storageKey: 'backups/pre-restore.dump',
-          totalFiles: 3,
-          totalSizeBytes: 19,
-        })
-      );
-      expect(reconcilePre.onConflictDoUpdateMock).toHaveBeenCalledWith(
-        expect.objectContaining({
-          set: expect.objectContaining({
-            status: 'BERHASIL',
-            storageKey: 'backups/pre-restore.dump',
-          }),
-        })
-      );
+      expect(result.restoredFromId).toBe(target.id);
+      const depts = await ctx.db.select().from(departments);
+      expect(depts.map((d) => d.name)).toEqual(['Kepegawaian']);
+
+      const jobs = await ctx.db.select().from(backupJobs);
+      const targetRow = jobs.find((j) => j.id === target.id)!;
+      const preRow = jobs.find((j) => j.id === result.preRestoreBackupId)!;
+      expect(targetRow.status).toBe('BERHASIL');
+      expect(preRow.triggerType).toBe('PRE_RESTORE');
+      expect(preRow.status).toBe('BERHASIL');
+      expect(preRow.storageKey).toBeTruthy();
+      expect(preRow.finishedAt).toBeInstanceOf(Date);
       expect(mockRecordAuditLog).toHaveBeenCalledWith(
         expect.objectContaining({
-          actorUserId: ADMIN_USER.id,
           action: 'BACKUP_RESTORED',
-          entityType: 'backup_job',
-          entityId: BACKUP_ID_1,
-        })
-      );
-    });
-
-    it('rolls back using PRE_RESTORE buffer, reconciles PRE_RESTORE row, and logs BACKUP_RESTORE_ROLLED_BACK when restoreDb fails', async () => {
-      const targetRow = makeBackupDbRow({
-        id: BACKUP_ID_1,
-        status: 'BERHASIL',
-        storageKey: 'backups/target.dump',
-      });
-      const preRunningRow = makeBackupDbRow({
-        id: PRE_RESTORE_ID,
-        triggerType: 'PRE_RESTORE',
-        status: 'BERJALAN',
-        storageKey: null,
-        finishedAt: null,
-      });
-      const preCompletedRow = makeBackupDbRow({
-        id: PRE_RESTORE_ID,
-        triggerType: 'PRE_RESTORE',
-        status: 'BERHASIL',
-        totalFiles: 3,
-        totalSizeBytes: 21,
-        storageKey: 'backups/pre-restore.dump',
-      });
-
-      mockSelectLimitReturning([targetRow]);
-      mockInsertReturning(preRunningRow);
-      mockSelectReturning([{ count: 3 }]);
-      mockUpdateReturning(preCompletedRow);
-      const reconcilePre = mockInsertReconcile();
-
-      const storage = createMockStorage();
-      const seenContents: string[] = [];
-      const restoreDbSpy = vi
-        .fn()
-        .mockImplementationOnce(async (inPath: string) => {
-          const { readFile } = await import('node:fs/promises');
-          seenContents.push((await readFile(inPath)).toString('utf8'));
-          throw new Error('corrupt dump');
-        })
-        .mockImplementationOnce(async (inPath: string) => {
-          const { readFile } = await import('node:fs/promises');
-          seenContents.push((await readFile(inPath)).toString('utf8'));
-        });
-
-      await expect(
-        restoreFromBackup({
-          backupJobId: BACKUP_ID_1,
-          actorUserId: ADMIN_USER.id,
-          deps: {
-            storage,
-            dumpDb: async (outPath) => {
-              await writeFile(outPath, Buffer.from('safe-pre-restore-dump'));
-            },
-            restoreDb: restoreDbSpy,
+          entityId: target.id,
+          metadata: {
+            restoredFromId: target.id,
+            preRestoreBackupId: result.preRestoreBackupId,
           },
         })
-      ).rejects.toBeInstanceOf(RestoreRolledBackError);
-
-      expect(seenContents).toEqual([
-        'target-dump-bytes',
-        'safe-pre-restore-dump',
-      ]);
-      expect(reconcilePre.valuesMock).toHaveBeenCalledWith(
-        expect.objectContaining({
-          id: PRE_RESTORE_ID,
-          triggerType: 'PRE_RESTORE',
-          status: 'BERHASIL',
-          storageKey: 'backups/pre-restore.dump',
-          totalFiles: 3,
-          totalSizeBytes: 21,
-        })
       );
-      expect(reconcilePre.onConflictDoUpdateMock).toHaveBeenCalledWith(
-        expect.objectContaining({
-          set: expect.objectContaining({
-            status: 'BERHASIL',
-            storageKey: 'backups/pre-restore.dump',
-          }),
-        })
-      );
-      expect(mockRecordAuditLog).toHaveBeenCalledWith(
-        expect.objectContaining({
-          action: 'BACKUP_RESTORE_ROLLED_BACK',
-          entityId: BACKUP_ID_1,
-        })
-      );
+      expect(await lockRows()).toEqual([]);
     });
 
-    it('retryBackupJob rejects non-GAGAL jobs and runs MANUAL backup for GAGAL job', async () => {
-      mockSelectLimitReturning([
-        makeBackupDbRow({ id: BACKUP_ID_1, status: 'BERHASIL' }),
-      ]);
-      await expect(
-        retryBackupJob({
-          failedJobId: BACKUP_ID_1,
-          actorUserId: ADMIN_USER.id,
-        })
-      ).rejects.toThrow('Hanya backup berstatus gagal yang dapat diulang');
-
-      mockSelectLimitReturning([
-        makeBackupDbRow({ id: BACKUP_ID_2, status: 'GAGAL' }),
-      ]);
-      mockInsertReturning(
-        makeBackupDbRow({ id: BACKUP_ID_1, status: 'BERJALAN', finishedAt: null })
-      );
-      mockSelectReturning([{ count: 2 }]);
-      mockUpdateReturning(
-        makeBackupDbRow({ id: BACKUP_ID_1, status: 'BERHASIL', totalFiles: 2 })
+    it('keeps its own lock across the PRE_RESTORE backup (no re-acquire, no BackupInProgressError)', async () => {
+      await seedAdmin();
+      const storage = createMemoryStorage();
+      const target = await backupNow(storage);
+      const seen: unknown[] = [];
+      (storage.upload as ReturnType<typeof vi.fn>).mockImplementation(
+        async ({ buffer, filename }: { buffer: Buffer; filename: string }) => {
+          seen.push(await lockRows());
+          const storageKey = `backups/${stored.size}-${filename}`;
+          stored.set(storageKey, buffer);
+          return { storageKey, storagePath: '/x' };
+        }
       );
 
-      const retried = await retryBackupJob({
-        failedJobId: BACKUP_ID_2,
+      await restoreFromBackup({
+        backupJobId: target.id,
         actorUserId: ADMIN_USER.id,
-        deps: {
-          storage: createMockStorage(),
-          dumpDb: async (outPath) => {
-            await writeFile(outPath, Buffer.from('retry-dump'));
-          },
-        },
+        deps: { storage },
       });
-      expect(retried.status).toBe('BERHASIL');
+      expect(seen).toHaveLength(1);
+      expect((seen[0] as unknown[]).length).toBe(1);
     });
 
-    it('aborts restore without touching restoreDb when PRE_RESTORE or download fails and prevents concurrent runs', async () => {
-      mockSelectLimitReturning([]);
+    // A target that passes validation but fails inside the DB transaction (duplicate primary key).
+    async function brokenTarget(storage: StorageProvider) {
+      const target = await backupNow(storage);
+      const parsed = JSON.parse(
+        gunzipSync(stored.get(target.storageKey!)!).toString('utf8')
+      );
+      parsed.tables.departments.push({ ...parsed.tables.departments[0] });
+      stored.set(
+        target.storageKey!,
+        gzipSync(Buffer.from(JSON.stringify(parsed), 'utf8'))
+      );
+      return target;
+    }
+
+    it('leaves the database untouched on apply failure (no re-apply of PRE_RESTORE), keeps writes made after the PRE_RESTORE snapshot, and logs BACKUP_RESTORE_ROLLED_BACK', async () => {
+      await seedAdmin();
+      await seedDepartment('Kepegawaian');
+      const storage = createMemoryStorage();
+      const target = await brokenTarget(storage);
+      await seedDepartment('Keuangan');
+      // A concurrent writer commits after the PRE_RESTORE snapshot was taken.
+      const baseUpload = storage.upload as ReturnType<typeof vi.fn>;
+      const impl = baseUpload.getMockImplementation() as (a: unknown) => Promise<unknown>;
+      baseUpload.mockImplementation(async (arg: never) => {
+        const result = await impl(arg);
+        await seedDepartment('DitulisSetelahSnapshot');
+        return result;
+      });
+
       await expect(
         restoreFromBackup({
-          backupJobId: BACKUP_ID_1,
-          actorUserId: ADMIN_USER.id,
-        })
-      ).rejects.toBeInstanceOf(BackupNotFoundError);
-
-      mockSelectLimitReturning([
-        makeBackupDbRow({ id: BACKUP_ID_2, status: 'GAGAL', storageKey: null }),
-      ]);
-      await expect(
-        restoreFromBackup({
-          backupJobId: BACKUP_ID_2,
-          actorUserId: ADMIN_USER.id,
-        })
-      ).rejects.toBeInstanceOf(BackupValidationError);
-
-      mockSelectLimitReturning([makeBackupDbRow({ id: BACKUP_ID_1 })]);
-      mockInsertReturning(
-        makeBackupDbRow({
-          id: PRE_RESTORE_ID,
-          triggerType: 'PRE_RESTORE',
-          status: 'BERJALAN',
-          finishedAt: null,
-        })
-      );
-      mockSelectReturning([{ count: 1 }]);
-      mockUpdateReturning(
-        makeBackupDbRow({
-          id: PRE_RESTORE_ID,
-          triggerType: 'PRE_RESTORE',
-          status: 'BERHASIL',
-        })
-      );
-
-      let releaseDownload!: () => void;
-      const downloadGate = new Promise<void>((resolve) => {
-        releaseDownload = resolve;
-      });
-      const restoreDbSpy = vi.fn();
-      const storage = createMockStorage({
-        download: vi.fn(async () => {
-          await downloadGate;
-          throw new StorageDisconnectedError();
-        }),
-      });
-
-      const restorePromise = restoreFromBackup({
-        backupJobId: BACKUP_ID_1,
-        actorUserId: ADMIN_USER.id,
-        deps: {
-          storage,
-          dumpDb: async (outPath) => {
-            await writeFile(outPath, Buffer.from('pre-dump'));
-          },
-          restoreDb: restoreDbSpy,
-        },
-      });
-
-      await vi.waitFor(() => {
-        expect(storage.download).toHaveBeenCalledTimes(1);
-      });
-
-      await expect(
-        runBackupJob({
-          triggerType: 'MANUAL',
+          backupJobId: target.id,
           actorUserId: ADMIN_USER.id,
           deps: { storage },
         })
-      ).rejects.toBeInstanceOf(BackupInProgressError);
+      ).rejects.toBeInstanceOf(RestoreRolledBackError);
 
-      releaseDownload();
-      await expect(restorePromise).rejects.toBeInstanceOf(
-        StorageDisconnectedError
+      const depts = await ctx.db.select().from(departments);
+      expect(depts.map((d) => d.name).sort()).toEqual([
+        'DitulisSetelahSnapshot',
+        'Kepegawaian',
+        'Keuangan',
+      ]);
+      const pre = (await ctx.db.select().from(backupJobs)).find(
+        (j) => j.triggerType === 'PRE_RESTORE'
       );
-      expect(restoreDbSpy).not.toHaveBeenCalled();
+      expect(pre?.status).toBe('BERHASIL');
+      expect(mockRecordAuditLog).toHaveBeenCalledWith(
+        expect.objectContaining({ action: 'BACKUP_RESTORE_ROLLED_BACK' })
+      );
+      expect(await lockRows()).toEqual([]);
+    });
 
-      // Verify lock was released after restore failure
-      const page = await (async () => {
-        mockDbSelect.mockReturnValueOnce({
-          from: vi.fn().mockReturnValue({
-            orderBy: vi.fn().mockReturnValue({
-              limit: vi.fn().mockReturnValue({
-                offset: vi.fn().mockResolvedValue([]),
-              }),
-            }),
+    it('rejects an invalid target snapshot as a validation error and leaves the data as-is', async () => {
+      await seedAdmin();
+      await seedDepartment('Kepegawaian');
+      const storage = createMemoryStorage();
+      const target = await backupNow(storage);
+      await seedDepartment('Keuangan');
+      stored.set(target.storageKey!, Buffer.from('corrupt'));
+
+      await expect(
+        restoreFromBackup({
+          backupJobId: target.id,
+          actorUserId: ADMIN_USER.id,
+          deps: { storage },
+        })
+      ).rejects.toBeInstanceOf(BackupValidationError);
+
+      const depts = await ctx.db.select().from(departments);
+      expect(depts.map((d) => d.name).sort()).toEqual(['Kepegawaian', 'Keuangan']);
+      expect(await lockRows()).toEqual([]);
+    });
+
+    it('records the PRE_RESTORE row with createdBy null when the actor does not exist in the restored data', async () => {
+      const storage = createMemoryStorage();
+      const target = await runBackupJob({
+        triggerType: 'MANUAL',
+        actorUserId: null,
+        deps: { storage },
+      }); // snapshot has no users
+      await seedAdmin(); // actor created after the snapshot
+
+      const result = await restoreFromBackup({
+        backupJobId: target.id,
+        actorUserId: ADMIN_USER.id,
+        deps: { storage },
+      });
+
+      expect(await ctx.db.select().from(users)).toEqual([]);
+      const [pre] = await ctx.db
+        .select()
+        .from(backupJobs)
+        .where(eq(backupJobs.id, result.preRestoreBackupId));
+      expect(pre.createdBy).toBeNull();
+      expect(pre.status).toBe('BERHASIL');
+    });
+
+    it('aborts without touching data when the PRE_RESTORE snapshot fails, and releases the lock', async () => {
+      await seedAdmin();
+      const storage = createMemoryStorage();
+      const target = await backupNow(storage);
+      await seedDepartment('Keuangan');
+      (storage.upload as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+        new Error('drive full')
+      );
+
+      await expect(
+        restoreFromBackup({
+          backupJobId: target.id,
+          actorUserId: ADMIN_USER.id,
+          deps: { storage },
+        })
+      ).rejects.toThrow('drive full');
+
+      expect((await ctx.db.select().from(departments)).length).toBe(1);
+      expect(await lockRows()).toEqual([]);
+    });
+
+    it('validates id, existence and status, and refuses while another run holds the lock', async () => {
+      await expect(
+        restoreFromBackup({ backupJobId: 'nope', actorUserId: ADMIN_USER.id })
+      ).rejects.toBeInstanceOf(BackupValidationError);
+      await expect(
+        restoreFromBackup({ backupJobId: MISSING_ID, actorUserId: ADMIN_USER.id })
+      ).rejects.toBeInstanceOf(BackupNotFoundError);
+
+      const failed = await runBackupJob({
+        triggerType: 'MANUAL',
+        deps: {
+          storage: createMemoryStorage({
+            upload: vi.fn().mockRejectedValue(new Error('x')),
           }),
-        });
-        mockDbSelect.mockReturnValueOnce({
-          from: vi.fn().mockResolvedValue([{ count: 0 }]),
-        });
-        return listBackupJobs();
-      })();
-      expect(page.total).toBe(0);
+        },
+      });
+      await expect(
+        restoreFromBackup({ backupJobId: failed.id, actorUserId: ADMIN_USER.id })
+      ).rejects.toThrow('Hanya backup berstatus berhasil yang dapat di-restore');
+
+      await acquireJobLock(ctx.db, 'backup');
+      await expect(
+        restoreFromBackup({ backupJobId: failed.id, actorUserId: ADMIN_USER.id })
+      ).rejects.toBeInstanceOf(BackupInProgressError);
+      await expect(
+        retryBackupJob({ failedJobId: failed.id, actorUserId: ADMIN_USER.id })
+      ).rejects.toBeInstanceOf(BackupInProgressError);
+    });
+
+    it('retryBackupJob rejects non-GAGAL jobs and runs a MANUAL backup for a GAGAL job', async () => {
+      const ok = await runBackupJob({
+        triggerType: 'MANUAL',
+        deps: { storage: createMemoryStorage() },
+      });
+      await expect(
+        retryBackupJob({ failedJobId: 'bad', actorUserId: ADMIN_USER.id })
+      ).rejects.toBeInstanceOf(BackupValidationError);
+      await expect(
+        retryBackupJob({ failedJobId: MISSING_ID, actorUserId: ADMIN_USER.id })
+      ).rejects.toBeInstanceOf(BackupNotFoundError);
+      await expect(
+        retryBackupJob({ failedJobId: ok.id, actorUserId: ADMIN_USER.id })
+      ).rejects.toThrow('Hanya backup berstatus gagal yang dapat diulang');
+
+      const failed = await runBackupJob({
+        triggerType: 'MANUAL',
+        deps: {
+          storage: createMemoryStorage({
+            upload: vi.fn().mockRejectedValue(new Error('x')),
+          }),
+        },
+      });
+      await seedAdmin();
+      const retried = await retryBackupJob({
+        failedJobId: failed.id,
+        actorUserId: ADMIN_USER.id,
+        deps: { storage: createMemoryStorage() },
+      });
+      expect(retried.status).toBe('BERHASIL');
+      expect(retried.triggerType).toBe('MANUAL');
+      expect(retried.id).not.toBe(failed.id);
+      expect(await lockRows()).toEqual([]);
+    });
+  });
+
+  describe('listBackupJobs', () => {
+    it('paginates newest-first and reports total/hasMore/latestBackup', async () => {
+      const storage = createMemoryStorage();
+      const ids: string[] = [];
+      for (let i = 0; i < 3; i += 1) {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(new Date(`2026-12-1${i + 1}T02:00:00Z`));
+        ids.push((await runBackupJob({ triggerType: 'MANUAL', deps: { storage } })).id);
+        vi.useRealTimers();
+      }
+      const page = await listBackupJobs({ limit: 1, offset: 1, db: ctx.db });
+      expect(page.total).toBe(3);
+      expect(page.items.map((i) => i.id)).toEqual([ids[1]]);
+      expect(page.latestBackup?.id).toBe(ids[2]);
+      expect(page.hasMore).toBe(true);
     });
   });
 
   describe('/api/backups/* routes RBAC and contracts', () => {
     it('enforces 401/403 ADMIN-only access across all /api/backups/* routes', async () => {
-      const nonAdminUsers = [STAF_TU_USER, PIMPINAN_USER, BAGIAN_USER];
-
-      mockRequireApiSession.mockResolvedValue({
-        response: unauthorizedResponse(),
-      });
-      expect(
-        (
-          await getBackupsRoute(
-            new NextRequest('http://localhost:3000/api/backups')
-          )
-        ).status
-      ).toBe(401);
-      expect((await runBackupRoute()).status).toBe(401);
-      expect(
+      const callAll = async () => [
+        (await getBackupsRoute(new NextRequest('http://localhost:3000/api/backups'))).status,
+        (await runBackupRoute()).status,
         (
           await retryBackupRoute(
-            makeJsonRequest(
-              `http://localhost:3000/api/backups/${BACKUP_ID_1}/retry`
-            ),
-            { params: Promise.resolve({ id: BACKUP_ID_1 }) }
+            makeJsonRequest(`http://localhost:3000/api/backups/${MISSING_ID}/retry`),
+            { params: Promise.resolve({ id: MISSING_ID }) }
           )
-        ).status
-      ).toBe(401);
-      expect(
+        ).status,
         (
           await restoreBackupRoute(
             makeJsonRequest(
-              `http://localhost:3000/api/backups/${BACKUP_ID_1}/restore`,
+              `http://localhost:3000/api/backups/${MISSING_ID}/restore`,
               { confirm: true }
             ),
-            { params: Promise.resolve({ id: BACKUP_ID_1 }) }
+            { params: Promise.resolve({ id: MISSING_ID }) }
           )
-        ).status
-      ).toBe(401);
+        ).status,
+      ];
 
-      for (const user of nonAdminUsers) {
-        mockRequireApiSession.mockImplementation(
-          async (allowedRoles?: string[]) => {
-            if (allowedRoles && !allowedRoles.includes(user.role)) {
-              return { response: forbiddenResponse() };
-            }
-            return { user };
-          }
+      mockRequireApiSession.mockResolvedValue({ response: unauthorizedResponse() });
+      expect(await callAll()).toEqual([401, 401, 401, 401]);
+
+      for (const user of [STAF_TU_USER, PIMPINAN_USER, BAGIAN_USER]) {
+        mockRequireApiSession.mockImplementation(async (allowedRoles?: string[]) =>
+          allowedRoles && !allowedRoles.includes(user.role)
+            ? { response: forbiddenResponse() }
+            : { user }
         );
-
-        expect(
-          (
-            await getBackupsRoute(
-              new NextRequest('http://localhost:3000/api/backups')
-            )
-          ).status
-        ).toBe(403);
-        expect((await runBackupRoute()).status).toBe(403);
-        expect(
-          (
-            await retryBackupRoute(
-              makeJsonRequest(
-                `http://localhost:3000/api/backups/${BACKUP_ID_1}/retry`
-              ),
-              { params: Promise.resolve({ id: BACKUP_ID_1 }) }
-            )
-          ).status
-        ).toBe(403);
-        expect(
-          (
-            await restoreBackupRoute(
-              makeJsonRequest(
-                `http://localhost:3000/api/backups/${BACKUP_ID_1}/restore`,
-                { confirm: true }
-              ),
-              { params: Promise.resolve({ id: BACKUP_ID_1 }) }
-            )
-          ).status
-        ).toBe(403);
+        expect(await callAll()).toEqual([403, 403, 403, 403]);
       }
     });
 
-    it('GET /api/backups returns latestBackup, items, total, and hasMore', async () => {
+    it('GET /api/backups returns latestBackup, items, total, and hasMore, and rejects bad pagination', async () => {
       mockRequireApiSession.mockResolvedValue({ user: ADMIN_USER });
-      const row = makeBackupDbRow();
-
-      mockDbSelect.mockReturnValueOnce({
-        from: vi.fn().mockReturnValue({
-          orderBy: vi.fn().mockReturnValue({
-            limit: vi.fn().mockReturnValue({
-              offset: vi.fn().mockResolvedValue([row]),
-            }),
-          }),
-        }),
-      });
-      mockDbSelect.mockReturnValueOnce({
-        from: vi.fn().mockResolvedValue([{ count: 1 }]),
+      const job = await runBackupJob({
+        triggerType: 'MANUAL',
+        deps: { storage: createMemoryStorage() },
       });
 
       const response = await getBackupsRoute(
@@ -1129,322 +731,127 @@ describe('Backup & Restore Engine', () => {
       );
       expect(response.status).toBe(200);
       const json = await response.json();
-      expect(json.latestBackup.id).toBe(BACKUP_ID_1);
+      expect(json.latestBackup.id).toBe(job.id);
       expect(json.items).toHaveLength(1);
       expect(json.total).toBe(1);
       expect(json.hasMore).toBe(false);
 
-      const badQuery = await getBackupsRoute(
+      const bad = await getBackupsRoute(
         new NextRequest('http://localhost:3000/api/backups?limit=0')
       );
-      expect(badQuery.status).toBe(400);
-
-      const row2 = makeBackupDbRow({ id: BACKUP_ID_2 });
-      mockDbSelect.mockReturnValueOnce({
-        from: vi.fn().mockReturnValue({
-          orderBy: vi.fn().mockReturnValue({
-            limit: vi.fn().mockReturnValue({
-              offset: vi.fn().mockResolvedValue([row2]),
-            }),
-          }),
-        }),
-      });
-      mockDbSelect.mockReturnValueOnce({
-        from: vi.fn().mockResolvedValue([{ count: 3 }]),
-      });
-      mockDbSelect.mockReturnValueOnce({
-        from: vi.fn().mockReturnValue({
-          orderBy: vi.fn().mockReturnValue({
-            limit: vi.fn().mockResolvedValue([row]),
-          }),
-        }),
-      });
-
-      const paged = await getBackupsRoute(
-        new NextRequest('http://localhost:3000/api/backups?limit=1&offset=1')
-      );
-      expect(paged.status).toBe(200);
-      const pagedJson = await paged.json();
-      expect(pagedJson.latestBackup.id).toBe(BACKUP_ID_1);
-      expect(pagedJson.items[0].id).toBe(BACKUP_ID_2);
-      expect(pagedJson.hasMore).toBe(true);
+      expect(bad.status).toBe(400);
     });
 
-    it('POST /api/backups/run returns 201 on success and 503 with backup row when Drive is disconnected', async () => {
+    it('POST /api/backups/run returns 201 on success, 503 with backup row when Drive is disconnected, and 409 when locked', async () => {
       mockRequireApiSession.mockResolvedValue({ user: ADMIN_USER });
-      mockGetStorageProvider.mockReturnValue(createMockStorage());
-      mockInsertReturning(
-        makeBackupDbRow({ id: BACKUP_ID_1, status: 'BERJALAN', finishedAt: null })
-      );
-      mockSelectReturning([{ count: 5 }]);
-      mockUpdateReturning(
-        makeBackupDbRow({ id: BACKUP_ID_1, status: 'BERHASIL', totalFiles: 5 })
-      );
+      await seedAdmin();
+      mockGetStorageProvider.mockReturnValue(createMemoryStorage());
 
       const okResponse = await runBackupRoute();
       expect(okResponse.status).toBe(201);
-      const okJson = await okResponse.json();
-      expect(okJson.backup.status).toBe('BERHASIL');
+      expect((await okResponse.json()).backup.status).toBe('BERHASIL');
 
       mockGetStorageProvider.mockReturnValue(
-        createMockStorage({
+        createMemoryStorage({
           upload: vi.fn().mockRejectedValue(new StorageDisconnectedError()),
         })
       );
-      mockInsertReturning(
-        makeBackupDbRow({ id: BACKUP_ID_2, status: 'BERJALAN', finishedAt: null })
-      );
-      mockSelectReturning([{ count: 5 }]);
-      mockUpdateReturning(
-        makeBackupDbRow({
-          id: BACKUP_ID_2,
-          status: 'GAGAL',
-          errorMessage: 'Gagal, koneksi Drive terputus',
-        })
-      );
-
       const errResponse = await runBackupRoute();
       expect(errResponse.status).toBe(503);
       const errJson = await errResponse.json();
       expect(errJson.error).toBe('Gagal, koneksi Drive terputus');
       expect(errJson.backup.status).toBe('GAGAL');
+
+      await acquireJobLock(ctx.db, 'backup');
+      const locked = await runBackupRoute();
+      expect(locked.status).toBe(409);
+      expect((await locked.json()).error).toBe(
+        'Proses backup atau restore lain sedang berjalan'
+      );
     });
 
-    it('POST /api/backups/[id]/restore rejects missing or false confirm with 400 and returns 500 with rolledBack: true on rollback', async () => {
+    it('POST /api/backups/[id]/restore validates the body, returns 400 for an invalid snapshot, 500 with rolledBack on apply failure, and 200 on a clean restore', async () => {
       mockRequireApiSession.mockResolvedValue({ user: ADMIN_USER });
-
-      const missingConfirm = await restoreBackupRoute(
-        makeJsonRequest(
-          `http://localhost:3000/api/backups/${BACKUP_ID_1}/restore`,
-          {}
-        ),
-        { params: Promise.resolve({ id: BACKUP_ID_1 }) }
-      );
-      expect(missingConfirm.status).toBe(400);
-
-      const falseConfirm = await restoreBackupRoute(
-        makeJsonRequest(
-          `http://localhost:3000/api/backups/${BACKUP_ID_1}/restore`,
-          { confirm: false }
-        ),
-        { params: Promise.resolve({ id: BACKUP_ID_1 }) }
-      );
-      expect(falseConfirm.status).toBe(400);
-
-      const invalidUuid = await restoreBackupRoute(
-        makeJsonRequest('http://localhost:3000/api/backups/not-a-uuid/restore', {
-          confirm: true,
-        }),
-        { params: Promise.resolve({ id: 'not-a-uuid' }) }
-      );
-      expect(invalidUuid.status).toBe(400);
-
-      mockGetStorageProvider.mockReturnValue(createMockStorage());
-      mockSelectLimitReturning([makeBackupDbRow({ id: BACKUP_ID_1 })]);
-      mockInsertReturning(
-        makeBackupDbRow({
-          id: PRE_RESTORE_ID,
-          triggerType: 'PRE_RESTORE',
-          status: 'BERJALAN',
-          finishedAt: null,
-        })
-      );
-      mockSelectReturning([{ count: 2 }]);
-      mockUpdateReturning(
-        makeBackupDbRow({
-          id: PRE_RESTORE_ID,
-          triggerType: 'PRE_RESTORE',
-          status: 'BERHASIL',
-        })
-      );
-      mockInsertReconcile();
-
-      let restoreCallCount = 0;
-      mockExecFile.mockImplementation(
-        (
-          file: string,
-          args: string[],
-          _options: Record<string, unknown>,
-          callback: (
-            error: Error | null,
-            result?: { stdout: string; stderr: string }
-          ) => void
-        ) => {
-          if (file.includes('pg_dump')) {
-            const fIndex = args.indexOf('-f');
-            writeFile(args[fIndex + 1], Buffer.from('pre-restore-dump'))
-              .then(() => callback(null, { stdout: '', stderr: '' }))
-              .catch((err) => callback(err as Error));
-            return;
-          }
-          restoreCallCount += 1;
-          if (restoreCallCount === 1) {
-            callback(new Error('pg_restore failed'));
-            return;
-          }
-          callback(null, { stdout: '', stderr: '' });
-        }
-      );
-
-      const rollbackResponse = await restoreBackupRoute(
-        makeJsonRequest(
-          `http://localhost:3000/api/backups/${BACKUP_ID_1}/restore`,
-          { confirm: true }
-        ),
-        { params: Promise.resolve({ id: BACKUP_ID_1 }) }
-      );
-
-      expect(rollbackResponse.status).toBe(500);
-      const rollbackJson = await rollbackResponse.json();
-      expect(rollbackJson).toEqual({
-        error:
-          'Restore gagal dan database telah dikembalikan ke snapshot pra-restore',
-        rolledBack: true,
-        preRestoreBackupId: PRE_RESTORE_ID,
-      });
-    });
-
-    it('POST /api/backups/[id]/restore returns 200 ok on clean restore and POST /api/backups/[id]/retry validates UUID, 404, and 201', async () => {
-      mockRequireApiSession.mockResolvedValue({ user: ADMIN_USER });
-
-      const badRetry = await retryBackupRoute(
-        makeJsonRequest('http://localhost:3000/api/backups/bad-id/retry'),
-        { params: Promise.resolve({ id: 'bad-id' }) }
-      );
-      expect(badRetry.status).toBe(400);
-
-      mockSelectLimitReturning([]);
-      const missingRetry = await retryBackupRoute(
-        makeJsonRequest(
-          `http://localhost:3000/api/backups/${BACKUP_ID_2}/retry`
-        ),
-        { params: Promise.resolve({ id: BACKUP_ID_2 }) }
-      );
-      expect(missingRetry.status).toBe(404);
-
-      mockGetStorageProvider.mockReturnValue(createMockStorage());
-      mockSelectLimitReturning([
-        makeBackupDbRow({ id: BACKUP_ID_2, status: 'GAGAL' }),
-      ]);
-      mockInsertReturning(
-        makeBackupDbRow({
-          id: BACKUP_ID_1,
-          status: 'BERJALAN',
-          finishedAt: null,
-        })
-      );
-      mockSelectReturning([{ count: 2 }]);
-      mockUpdateReturning(
-        makeBackupDbRow({
-          id: BACKUP_ID_1,
-          status: 'BERHASIL',
-          totalFiles: 2,
-        })
-      );
-
-      const okRetry = await retryBackupRoute(
-        makeJsonRequest(
-          `http://localhost:3000/api/backups/${BACKUP_ID_2}/retry`
-        ),
-        { params: Promise.resolve({ id: BACKUP_ID_2 }) }
-      );
-      expect(okRetry.status).toBe(201);
-      expect((await okRetry.json()).backup.status).toBe('BERHASIL');
-
-      mockGetStorageProvider.mockReturnValue(createMockStorage());
-      mockSelectLimitReturning([makeBackupDbRow({ id: BACKUP_ID_1 })]);
-      mockInsertReturning(
-        makeBackupDbRow({
-          id: PRE_RESTORE_ID,
-          triggerType: 'PRE_RESTORE',
-          status: 'BERJALAN',
-          finishedAt: null,
-        })
-      );
-      mockSelectReturning([{ count: 2 }]);
-      mockUpdateReturning(
-        makeBackupDbRow({
-          id: PRE_RESTORE_ID,
-          triggerType: 'PRE_RESTORE',
-          status: 'BERHASIL',
-        })
-      );
-      mockInsertReconcile();
-      mockInsertReconcile();
-
-      const okRestore = await restoreBackupRoute(
-        makeJsonRequest(
-          `http://localhost:3000/api/backups/${BACKUP_ID_1}/restore`,
-          { confirm: true }
-        ),
-        { params: Promise.resolve({ id: BACKUP_ID_1 }) }
-      );
-      expect(okRestore.status).toBe(200);
-      expect(await okRestore.json()).toEqual({
-        ok: true,
-        restoredFromId: BACKUP_ID_1,
-        preRestoreBackupId: PRE_RESTORE_ID,
-      });
-    });
-
-    it('keeps clean restore successful when backup_jobs reconciliation encounters FK error or DB failure', async () => {
-      const targetRow = makeBackupDbRow({
-        id: BACKUP_ID_1,
-        status: 'BERHASIL',
-        storageKey: 'backups/target.dump',
-      });
-      const preRunningRow = makeBackupDbRow({
-        id: PRE_RESTORE_ID,
-        triggerType: 'PRE_RESTORE',
-        status: 'BERJALAN',
-        storageKey: null,
-        finishedAt: null,
-      });
-      const preCompletedRow = makeBackupDbRow({
-        id: PRE_RESTORE_ID,
-        triggerType: 'PRE_RESTORE',
-        status: 'BERHASIL',
-        storageKey: 'backups/pre-restore.dump',
-      });
-
-      mockSelectLimitReturning([targetRow]);
-      mockInsertReturning(preRunningRow);
-      mockSelectReturning([{ count: 1 }]);
-      mockUpdateReturning(preCompletedRow);
-      // Target reconcile succeeds
-      mockInsertReconcile();
-      // Pre-restore reconcile hits 23503 FK error then succeeds with createdBy: null
-      const fkErr = Object.assign(new Error('fk violation'), { code: '23503' });
-      mockDbInsert.mockReturnValueOnce({
-        values: vi.fn().mockReturnValue({
-          onConflictDoUpdate: vi.fn().mockRejectedValueOnce(fkErr),
-        }),
-      });
-      const fallbackReconcile = mockInsertReconcile();
-
-      const result = await restoreFromBackup({
-        backupJobId: BACKUP_ID_1,
+      await seedAdmin();
+      const storage = createMemoryStorage();
+      mockGetStorageProvider.mockReturnValue(storage);
+      const target = await runBackupJob({
+        triggerType: 'MANUAL',
         actorUserId: ADMIN_USER.id,
+        deps: { storage },
+      });
+      const call = (id: string, body: unknown) =>
+        restoreBackupRoute(
+          makeJsonRequest(`http://localhost:3000/api/backups/${id}/restore`, body),
+          { params: Promise.resolve({ id }) }
+        );
+
+      expect((await call(target.id, {})).status).toBe(400);
+      expect((await call(target.id, { confirm: false })).status).toBe(400);
+      expect((await call('not-a-uuid', { confirm: true })).status).toBe(400);
+      expect((await call(MISSING_ID, { confirm: true })).status).toBe(404);
+
+      const original = stored.get(target.storageKey!)!;
+      stored.set(target.storageKey!, Buffer.from('corrupt'));
+      const invalid = await call(target.id, { confirm: true });
+      expect(invalid.status).toBe(400);
+      expect(await invalid.json()).toEqual({ error: 'Format file backup tidak valid' });
+
+      const parsed = JSON.parse(gunzipSync(original).toString('utf8'));
+      parsed.tables.users.push({ ...parsed.tables.users[0] });
+      stored.set(
+        target.storageKey!,
+        gzipSync(Buffer.from(JSON.stringify(parsed), 'utf8'))
+      );
+      const rolledBack = await call(target.id, { confirm: true });
+      expect(rolledBack.status).toBe(500);
+      expect(await rolledBack.json()).toEqual({
+        error: 'Restore gagal dan database telah dikembalikan ke snapshot pra-restore',
+        rolledBack: true,
+        preRestoreBackupId: expect.any(String),
+      });
+
+      // restore the real snapshot bytes: clean path
+      const good = await runBackupJob({
+        triggerType: 'MANUAL',
+        actorUserId: ADMIN_USER.id,
+        deps: { storage },
+      });
+      const ok = await call(good.id, { confirm: true });
+      expect(ok.status).toBe(200);
+      expect(await ok.json()).toEqual({
+        ok: true,
+        restoredFromId: good.id,
+        preRestoreBackupId: expect.any(String),
+      });
+    });
+
+    it('POST /api/backups/[id]/retry validates UUID, 404, 400 for non-failed, and 201', async () => {
+      mockRequireApiSession.mockResolvedValue({ user: ADMIN_USER });
+      await seedAdmin();
+      const call = (id: string) =>
+        retryBackupRoute(
+          makeJsonRequest(`http://localhost:3000/api/backups/${id}/retry`),
+          { params: Promise.resolve({ id }) }
+        );
+
+      expect((await call('bad-id')).status).toBe(400);
+      expect((await call(MISSING_ID)).status).toBe(404);
+
+      const failed = await runBackupJob({
+        triggerType: 'MANUAL',
         deps: {
-          storage: createMockStorage(),
-          dumpDb: async (outPath) => {
-            await writeFile(outPath, Buffer.from('pre-dump'));
-          },
-          restoreDb: async () => undefined,
+          storage: createMemoryStorage({
+            upload: vi.fn().mockRejectedValue(new Error('x')),
+          }),
         },
       });
-
-      expect(result).toEqual({
-        restoredFromId: BACKUP_ID_1,
-        preRestoreBackupId: PRE_RESTORE_ID,
-      });
-      expect(fallbackReconcile.valuesMock).toHaveBeenCalledWith(
-        expect.objectContaining({
-          id: PRE_RESTORE_ID,
-          createdBy: null,
-          status: 'BERHASIL',
-        })
-      );
+      mockGetStorageProvider.mockReturnValue(createMemoryStorage());
+      const ok = await call(failed.id);
+      expect(ok.status).toBe(201);
+      const okJson = await ok.json();
+      expect(okJson.backup.status).toBe('BERHASIL');
+      expect((await call(okJson.backup.id)).status).toBe(400);
     });
   });
 });
