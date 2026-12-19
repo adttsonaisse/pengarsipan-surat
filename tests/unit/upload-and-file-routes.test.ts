@@ -73,6 +73,29 @@ function makeUploadRequest(file: File | null): NextRequest {
   });
 }
 
+/** 50 MB multipart body served in 256 KB chunks; `pulled()` counts how many were read. */
+function makeStreamedUploadRequest(headers: Record<string, string> = {}) {
+  const chunk = new Uint8Array(256 * 1024);
+  let count = 0;
+  const body = new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        count += 1;
+        controller.enqueue(chunk);
+        if (count === 200) controller.close();
+      },
+    },
+    { highWaterMark: 0 }
+  );
+  const request = new NextRequest('http://localhost:3000/api/uploads', {
+    method: 'POST',
+    headers: { 'content-type': 'multipart/form-data; boundary=x', ...headers },
+    body,
+    duplex: 'half',
+  });
+  return { request, pulled: () => count };
+}
+
 describe('Upload & File API routes', () => {
   const originalGsBinaryPath = process.env.GS_BINARY_PATH;
 
@@ -154,6 +177,50 @@ describe('Upload & File API routes', () => {
         code: 'FILE_TOO_LARGE',
       });
       expect(mockGetStorageProvider).not.toHaveBeenCalled();
+    });
+
+    it('rejects an oversized declared content-length without reading the body', async () => {
+      mockRequireApiSession.mockResolvedValueOnce({ user: STAF_TU_USER });
+      mockSelectRows([{ maxUploadSizeMb: 1 }]);
+      const { request, pulled } = makeStreamedUploadRequest({
+        'content-length': String(50 * 1024 * 1024),
+      });
+
+      const res = await uploadPost(request);
+
+      expect(res.status).toBe(413);
+      expect(await res.json()).toEqual({
+        error: 'Ukuran terlalu besar, maks. 1 MB',
+        code: 'FILE_TOO_LARGE',
+      });
+      expect(pulled()).toBe(0);
+    });
+
+    it('stops reading a body without content-length once it passes the limit', async () => {
+      mockRequireApiSession.mockResolvedValueOnce({ user: STAF_TU_USER });
+      mockSelectRows([{ maxUploadSizeMb: 1 }]);
+      const { request, pulled } = makeStreamedUploadRequest();
+
+      const res = await uploadPost(request);
+
+      expect(res.status).toBe(413);
+      // 1 MB limit + 64 KB multipart allowance, read in 256 KB chunks (the source has 200).
+      expect(pulled()).toBeLessThanOrEqual(6);
+    });
+
+    it('accepts a file of exactly the configured limit', async () => {
+      mockRequireApiSession.mockResolvedValueOnce({ user: STAF_TU_USER });
+      mockSelectRows([{ maxUploadSizeMb: 1 }]);
+      const upload = vi.fn().mockRejectedValue(new StorageDisconnectedError('x'));
+      mockGetStorageProvider.mockReturnValueOnce({ driver: 'LOCAL', upload });
+      const exact = Buffer.alloc(1024 * 1024);
+      VALID_JPEG_BYTES.copy(exact);
+
+      await uploadPost(
+        makeUploadRequest(new File([exact], 'pas.jpg', { type: 'image/jpeg' }))
+      );
+
+      expect(upload).toHaveBeenCalledTimes(1);
     });
 
     it('returns 422 when uploaded PDF is corrupt or password-protected', async () => {
